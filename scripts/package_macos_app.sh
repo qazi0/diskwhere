@@ -59,13 +59,9 @@ cp -p "$REPO_ROOT/THIRD_PARTY_NOTICES.txt" "$APP_PATH/Contents/Resources/THIRD_P
 cat > "${APP_PATH}/Contents/Resources/Credits.rtf" <<'RTF'
 {\rtf1\ansi\ansicpg1252\cocoartf2761
 {\fonttbl\f0\fnil\fcharset0 HelveticaNeue;\f1\fnil\fcharset0 HelveticaNeue-Medium;}
-\pard\tx560\tx1120\qc\partightenfactor0
-\f1\fs22 Pure C17 Visual Disk Space Analyzer\
-\f0\fs20 Licensed under the MIT License\
-\
-Portions of this software are copyright (c) The FreeType Project (www.freetype.org). All rights reserved.\
-Includes SDL3 (zlib), Brotli (MIT), libpng (libpng), and SQLite 3 (Public Domain).\
-See Contents/Resources/LICENSE and THIRD_PARTY_NOTICES.txt for project terms and third-party notices.
+\pard\tx560\tx1120\ql\partightenfactor0
+\f1\fs22 Fast, pure C visual disk space analyzer.\
+\f0\fs20 github.com/qazi0/diskwhere
 }
 RTF
 
@@ -99,7 +95,7 @@ cat > "${APP_PATH}/Contents/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright (c) 2026 Siraj Qazi. Licensed under the MIT License.</string>
+    <string>Copyright © 2026 Siraj Qazi · MIT License</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
 </dict>
