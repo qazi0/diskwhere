@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS ARM64 App Bundle
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Dependencies
+        run: brew install cmake sdl3 freetype sqlite
+
+      - name: Build And Package DiskWhere.app
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+          bash scripts/ci_verify.sh ./build/diskwhere --gui
+          ./scripts/package_macos_app.sh build build/DiskWhere.app
+          codesign --verify --deep --strict build/DiskWhere.app
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent build/DiskWhere.app "dist/DiskWhere-${TAG_NAME}-macos-arm64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*
+
+  build-linux:
+    name: Build Linux x86_64 CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential libsqlite3-dev
+
+      - name: Build And Archive Linux CLI
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cmake -S . -B build-cli -DCMAKE_BUILD_TYPE=Release -DDISKWHERE_BUILD_GUI=OFF
+          cmake --build build-cli -j
+          bash scripts/ci_verify.sh ./build-cli/diskwhere
+          PKG="DiskWhere-${TAG_NAME}-linux-x86_64-cli"
+          mkdir -p "dist/${PKG}"
+          cp build-cli/diskwhere LICENSE THIRD_PARTY_NOTICES.txt "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          rm -rf "dist/${PKG}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*.tar.gz
+
+  build-windows:
+    name: Build Windows x86_64 Bundle
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-freetype
+            git
+            python
+            zip
+
+      - name: Build And Archive Windows Bundle
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cmake -G Ninja -S . -B build-win -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win -j
+          bash scripts/ci_verify.sh ./build-win/diskwhere.exe
+          PKG="DiskWhere-${TAG_NAME}-windows-x86_64"
+          mkdir -p "dist/${PKG}"
+          cp build-win/diskwhere.exe LICENSE THIRD_PARTY_NOTICES.txt "dist/${PKG}/"
+          ldd build-win/diskwhere.exe | awk '/\/ucrt64\/bin\// {print $3}' | xargs -r -I{} cp -p "{}" "dist/${PKG}/"
+          (cd dist && zip -rq "${PKG}.zip" "${PKG}")
+          rm -rf "dist/${PKG}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*.zip
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-macos, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 Checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cat > /tmp/release-notes.md <<'NOTES'
+          ## DiskWhere Release
+
+          Pure ISO C17 disk usage analyzer with synchronized Folder Tree, Van Wijk Cushion Treemap, byte-weighted Rings, and 3D time-stratified Layers, plus APFS full-clone deduplication and safe developer cache and Git worktree cleanup.
+
+          ### Included Assets
+
+          - **macOS (Apple Silicon):** `DiskWhere-*-macos-arm64.zip` (self-contained ad-hoc signed `DiskWhere.app` bundling SDL3, FreeType2, SQLite3, libpng, and Brotli). After unzipping into `/Applications`, clear the browser quarantine attribute once:
+            ```sh
+            xattr -cr /Applications/DiskWhere.app
+            ```
+          - **Linux (`x86_64`):** `DiskWhere-*-linux-x86_64-cli.tar.gz` (headless CLI binary).
+          - **Windows (`x86_64`):** `DiskWhere-*-windows-x86_64.zip` (`diskwhere.exe` with bundled runtime DLLs).
+          - **Checksums:** `SHA256SUMS.txt`.
+          NOTES
+          if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${TAG_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "DiskWhere ${TAG_NAME}" \
+              --notes-file /tmp/release-notes.md
+          fi

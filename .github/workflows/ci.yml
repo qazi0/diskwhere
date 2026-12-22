@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS (Release, ASan+UBSan, App Bundle)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Dependencies
+        run: brew install cmake sdl3 freetype sqlite
+
+      - name: Build Strict Release
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: Verify Release End-To-End (CLI And Headless GUI)
+        run: bash scripts/ci_verify.sh ./build/diskwhere --gui
+
+      - name: Build And Verify ASan+UBSan
+        run: |
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DDISKWHERE_ASAN=ON
+          cmake --build build-asan -j
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            bash scripts/ci_verify.sh ./build-asan/diskwhere
+
+      - name: Package And Verify Self-Contained .app
+        run: |
+          ./scripts/package_macos_app.sh build build/DiskWhere.app
+          codesign --verify --deep --strict --verbose=2 build/DiskWhere.app
+          ./build/DiskWhere.app/Contents/MacOS/diskwhere --version
+
+  linux:
+    name: Linux (Release And ASan+UBSan CLI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential libsqlite3-dev
+
+      - name: Build Strict Release CLI
+        run: |
+          cmake -S . -B build-cli -DCMAKE_BUILD_TYPE=Release -DDISKWHERE_BUILD_GUI=OFF
+          cmake --build build-cli -j
+
+      - name: Verify Linux Release End-To-End
+        run: bash scripts/ci_verify.sh ./build-cli/diskwhere
+
+      - name: Build And Verify Linux ASan+UBSan CLI
+        run: |
+          cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DDISKWHERE_BUILD_GUI=OFF -DDISKWHERE_ASAN=ON
+          cmake --build build-asan -j
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            bash scripts/ci_verify.sh ./build-asan/diskwhere
+
+  windows:
+    name: Windows (MinGW UCRT64 GUI And CLI)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-freetype
+            git
+            python
+
+      - name: Build Strict Release (GUI + CLI)
+        run: |
+          cmake -G Ninja -S . -B build-win -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win -j
+
+      - name: Verify Windows End-To-End
+        run: bash scripts/ci_verify.sh ./build-win/diskwhere.exe
