@@ -1,12 +1,12 @@
 # DiskWhere
 
-Fast, pure C (~6 MB) visual disk space analyzer built for modern dev machines and the AI coding agent era.
+Fast, pure C (~7 MB) visual disk space analyzer built for modern dev machines and the AI coding agent era.
 
 ![DiskWhere](docs/screenshots/layers.gif)
 
 ## Install
 
-Download `DiskWhere-v1.0.0-macos-arm64.zip` from [GitHub Releases](https://github.com/qazi0/diskwhere/releases), drag `DiskWhere.app` to `/Applications`, and clear Gatekeeper quarantine once:
+Download `DiskWhere-v1.0.1-macos-arm64.zip` from [GitHub Releases](https://github.com/qazi0/diskwhere/releases), drag `DiskWhere.app` to `/Applications`, and clear Gatekeeper quarantine once:
 
 ```sh
 xattr -cr /Applications/DiskWhere.app

@@ -57,11 +57,12 @@ cp -p "$REPO_ROOT/LICENSE" "$APP_PATH/Contents/Resources/LICENSE"
 cp -p "$REPO_ROOT/THIRD_PARTY_NOTICES.txt" "$APP_PATH/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 
 cat > "${APP_PATH}/Contents/Resources/Credits.rtf" <<'RTF'
-{\rtf1\ansi\ansicpg1252\cocoartf2761
-{\fonttbl\f0\fnil\fcharset0 HelveticaNeue;\f1\fnil\fcharset0 HelveticaNeue-Medium;}
-\pard\tx560\tx1120\ql\partightenfactor0
-\f1\fs22 Fast, pure C visual disk space analyzer.\
-\f0\fs20 github.com/qazi0/diskwhere
+{\rtf1\ansi\ansicpg1252\cocoartf2870
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fnil\fcharset0 HelveticaNeue-Medium;\f1\fnil\fcharset0 HelveticaNeue;}
+\pard\pardeftab720\ql\sa60\partightenfactor0
+\f0\fs22 Fast, pure C visual disk space analyzer.\
+\pard\pardeftab720\ql\partightenfactor0
+\f1\fs20 {\field{\*\fldinst{HYPERLINK "https://github.com/qazi0/diskwhere"}}{\fldrslt \ul github.com/qazi0/diskwhere}}
 }
 RTF
 
@@ -87,9 +88,9 @@ cat > "${APP_PATH}/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.0.1</string>
     <key>CFBundleVersion</key>
-    <string>1.0.0</string>
+    <string>1.0.1</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>NSHighResolutionCapable</key>

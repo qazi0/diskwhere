@@ -135,13 +135,11 @@ jobs:
           TAG_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
           cat > /tmp/release-notes.md <<'NOTES'
-          ## DiskWhere Release
-
-          Pure ISO C17 disk usage analyzer with synchronized Folder Tree, Van Wijk Cushion Treemap, byte-weighted Rings, and 3D time-stratified Layers, plus APFS full-clone deduplication and safe developer cache and Git worktree cleanup.
+          Fast, pure C visual disk space analyzer with synchronized Folder Tree, Treemap, Rings, and 3D Layers, APFS clone deduplication, and safe developer cache and Git worktree cleanup.
 
           ### Included Assets
 
-          - **macOS (Apple Silicon):** `DiskWhere-*-macos-arm64.zip` (self-contained ad-hoc signed `DiskWhere.app` bundling SDL3, FreeType2, SQLite3, libpng, and Brotli). After unzipping into `/Applications`, clear the browser quarantine attribute once:
+          - **macOS (Apple Silicon):** `DiskWhere-*-macos-arm64.zip` (self-contained signed `DiskWhere.app`). After unzipping into `/Applications`, clear the browser quarantine attribute once:
             ```sh
             xattr -cr /Applications/DiskWhere.app
             ```
