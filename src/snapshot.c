@@ -791,6 +791,10 @@ DwError dw_snapshot_open(const char *db_path, DwSnapshotDb **out_db) {
         memcpy(resolved_path, db_path, plen + 1u);
     }
 
+    if (strcmp(resolved_path, ":memory:") != 0 && dw_path_is_dir(resolved_path)) {
+        return DW_ERR_IO;
+    }
+
     DwError err = dw_ensure_parent_dir(resolved_path);
     if (err != DW_OK) {
         return err;

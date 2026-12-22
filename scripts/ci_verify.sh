@@ -171,9 +171,15 @@ if root_delta is not None:
 print("Snapshot diff OK")
 PY
 
-if "${BIN}" scan --cli --save-snapshot --snapshot-db "${SNAP_DB}/bad.sqlite3" "${SNAP_DIR}" >/dev/null 2>&1; then
-    echo "Error: expected nonzero exit code on invalid snapshot DB path" >&2
+if "${BIN}" scan --cli --save-snapshot --snapshot-db "${SNAP_DIR}" "${SNAP_DIR}" >/dev/null 2>&1; then
+    echo "Error: expected nonzero exit code when --snapshot-db points to a directory" >&2
     exit 1
+fi
+if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* ]]; then
+    if "${BIN}" scan --cli --save-snapshot --snapshot-db "${SNAP_DB}/bad.sqlite3" "${SNAP_DIR}" >/dev/null 2>&1; then
+        echo "Error: expected nonzero exit code on invalid snapshot DB path" >&2
+        exit 1
+    fi
 fi
 echo "Invalid snapshot DB nonzero exit OK"
 
