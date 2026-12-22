@@ -409,13 +409,13 @@ typedef struct DwSearchIndex {
 static inline bool dw_search_get_any(const DwSearchIndex *idx, DwNodeId id) {
     if (!idx->bits) return false;
     size_t bit = (size_t)id * 2u;
-    return ((idx->bits[bit >> 3] >> (bit & 7u)) & 1u) != 0u;
+    return (((unsigned int)idx->bits[bit >> 3] >> (bit & 7u)) & 1u) != 0u;
 }
 
 static inline bool dw_search_get_self(const DwSearchIndex *idx, DwNodeId id) {
     if (!idx->bits) return false;
     size_t bit = (size_t)id * 2u + 1u;
-    return ((idx->bits[bit >> 3] >> (bit & 7u)) & 1u) != 0u;
+    return (((unsigned int)idx->bits[bit >> 3] >> (bit & 7u)) & 1u) != 0u;
 }
 
 static inline void dw_search_set_any(DwSearchIndex *idx, DwNodeId id) {

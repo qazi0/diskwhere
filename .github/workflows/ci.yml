@@ -13,7 +13,7 @@ concurrency:
 jobs:
   macos:
     name: macOS (Release, ASan+UBSan, App Bundle)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 

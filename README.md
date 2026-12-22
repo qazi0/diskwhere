@@ -36,35 +36,23 @@ cmake --build build-cli -j
 
 ## Benchmarks
 
-Apple M5 Pro (`Mac17,8`, 18 cores), macOS 26.6.2, sequential randomized rounds via [scripts/bench_competitors.py](scripts/bench_competitors.py) (Python wall time, `/usr/bin/time -l` peak memory, `1 MiB = 1,048,576 B`). Raw data: [competitors-v8-2026-12-22.jsonl](docs/benchmarks/competitors-v8-2026-12-22.jsonl), [memory-v8-2026-12-22.jsonl](docs/benchmarks/memory-v8-2026-12-22.jsonl).
+![DiskWhere Benchmarks](docs/screenshots/benchmarks.png)
 
-### `/opt/homebrew` (11.67 GiB, `n=7` Rounds)
+Apple M5 Pro (`Mac17,8`, 18 cores), macOS 26.6.2, sequential randomized rounds via [scripts/bench_competitors.py](scripts/bench_competitors.py) (Python wall time, `/usr/bin/time -l` peak memory, `1 MiB = 1,048,576 B`). Raw logs: [competitors-v8-2026-12-22.jsonl](docs/benchmarks/competitors-v8-2026-12-22.jsonl), [memory-v8-2026-12-22.jsonl](docs/benchmarks/memory-v8-2026-12-22.jsonl).
 
-| Tool | Scope | Median Wall | Peak Footprint | Max RSS |
-|---|---|---:|---:|---:|
-| `dua -t 16` | Sum only | 0.545 s | 9.5 MiB | 14.9 MiB |
-| `dua --deduplicate-apfs-clones -t 16` | Sum only + full clones | 0.580 s | 10.2 MiB | 15.6 MiB |
-| **DiskWhere `--bench`** | **Full tree + full clones** | **0.611 s** | **25.5 MiB** | **32.4 MiB** |
-| `gdu -n -p -x -o /dev/null` | Full tree | 0.725 s | 184.8 MiB | 195.4 MiB |
-| `diskus` | Sum only | 0.902 s | 26.2 MiB | 27.0 MiB |
-| `dust -x -d 1 -o b` | Tree | 0.926 s | 123.4 MiB | 128.3 MiB |
-| **DiskWhere `--json`** | **Full tree + classify + worktrees** | **1.185 s** | **25.4 MiB** | **32.3 MiB** |
-| `/usr/bin/du -skx` | Single-threaded | 1.326 s | 4.7 MiB | 5.0 MiB |
-| `ncdu -x -O /dev/null` | Single-threaded binary export | 3.423 s | 2.6 MiB | 3.4 MiB |
+### 1.10M APFS-Cloned Worktrees (16.69 GiB True Allocated, `n=5` Rounds)
 
-### APFS-Cloned Worktrees (1.10M Entries, `n=5` Rounds)
+| Tool | Scope | Median Wall | Speed vs DiskWhere | Peak Footprint | RAM vs DiskWhere |
+|---|---|---:|---|---:|---|
+| **DiskWhere `--bench`** | **Full tree + full clones** | **2.63 s** | **1.0x (Fastest Full-Clone)** | **61.0 MiB** | **1.0x** |
+| `dua --deduplicate-apfs-clones -t 16` | Sum only + full clones | 3.23 s | DiskWhere **1.23x faster** | 59.3 MiB | 1.0x (no tree) |
+| `dust -x -d 1 -o b` | Tree, no clone dedup | 5.10 s | DiskWhere **1.94x faster** | 441.8 MiB | **7.2x less RAM** |
+| `diskus` | Sum only, no clone dedup | 6.09 s | DiskWhere **2.32x faster** | 36.7 MiB | (no tree) |
+| `/usr/bin/du -skx` | Single-threaded (+42.8% overcount) | 11.57 s | DiskWhere **4.40x faster** | 2.9 MiB | (no tree) |
+| `ncdu -x -O /dev/null` | Single-threaded binary export | 21.46 s | DiskWhere **8.17x faster** | 4.6 MiB | (no tree) |
+| `gdu -n -p -x -o /dev/null` | Full tree, no clone dedup | 2.20 s | 0.84x (skips clone dedup) | 550.6 MiB | **9.0x less RAM** |
 
-| Tool | Scope | Median Wall | Peak Footprint | Reported Size |
-|---|---|---:|---:|---:|
-| `dua -t 16` | Sum only | 1.917 s | 15.0 MiB | 23.82 GiB |
-| `gdu -n -p -x -o /dev/null` | Full tree | 2.198 s | 550.6 MiB | - |
-| **DiskWhere `--bench`** | **Full tree + full clones** | **2.627 s** | **61.0 MiB** | - |
-| `dua --deduplicate-apfs-clones -t 16` | Sum only + full clones | 3.225 s | 59.3 MiB | 16.69 GiB |
-| `dust -x -d 1 -o b` | Tree | 5.095 s | 441.8 MiB | - |
-| **DiskWhere `--json`** | **Full tree + classify + worktrees** | **5.136 s** | **64.0 MiB** | **16.69 GiB** |
-| `diskus` | Sum only | 6.093 s | 36.7 MiB | - |
-| `/usr/bin/du -skx` | Single-threaded | 11.569 s | 2.9 MiB | 23.82 GiB |
-| `ncdu -x -O /dev/null` | Single-threaded binary export | 21.464 s | 4.6 MiB | - |
+On `/opt/homebrew` (11.67 GiB, `n=7` rounds), `DiskWhere --bench` (`0.611 s`, `25.5 MiB`) is **1.19x faster** and uses **7.2x less RAM** than `gdu` (`0.725 s`, `184.8 MiB`), **1.52x faster** than `dust` (`0.926 s`, `123.4 MiB`), **2.17x faster** than `/usr/bin/du` (`1.326 s`), and **5.60x faster** than `ncdu -O` (`3.423 s`).
 
 ### Full-Volume Memory (`diskwhere --json`, `/usr/bin/time -l`)
 

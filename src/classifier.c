@@ -3621,11 +3621,11 @@ static void dw_detect_duplicate_llm_models(const DwTree *tree, DwCulpritList *li
         list->items[i].is_duplicate_model = true;
         if (shared_names[0] != '\0') {
             snprintf(list->items[i].reason, sizeof(list->items[i].reason),
-                     "Duplicate Local LLM Weights (%s) Across %s; Consolidate Unused Store",
+                     "Duplicate Local LLM Weights (%.90s) Across %.90s; Consolidate Unused Store",
                      shared_names, store_names);
         } else {
             snprintf(list->items[i].reason, sizeof(list->items[i].reason),
-                     "Multiple Local LLM Stores On Disk (%s); Check For Duplicate Model Weights",
+                     "Multiple Local LLM Stores On Disk (%.120s); Check For Duplicate Model Weights",
                      store_names);
         }
     }

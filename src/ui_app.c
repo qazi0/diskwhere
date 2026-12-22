@@ -4222,7 +4222,7 @@ static void ui_picker_open(DwUiApp *app) {
             char ago[24];
             dw_format_age((age > 0) ? age : 0, ago, sizeof(ago));
             dw_format_bytes(list.items[0].total_alloc_bytes, k->size[i], sizeof(k->size[i]));
-            (void)snprintf(k->scanned[i], sizeof(k->scanned[i]), "Scanned %s Ago", ago);
+            (void)snprintf(k->scanned[i], sizeof(k->scanned[i]), "Scanned %.16s Ago", ago);
         }
         dw_snapshot_list_destroy(&list);
     }
