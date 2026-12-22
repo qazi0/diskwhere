@@ -2,7 +2,7 @@
 
 Fast, pure C (~6 MB) visual disk space analyzer built for modern dev machines and the AI coding agent era.
 
-![DiskWhere Treemap](docs/screenshots/treemap.png)
+![DiskWhere](docs/screenshots/layers.gif)
 
 ## Install
 
@@ -33,12 +33,6 @@ cmake --build build-cli -j
 - **Built For The AI-Agent Era:** Surfaces and safely cleans `node_modules`, `.next`, `target`, Docker/Colima VMs, Hugging Face and MLX model weights, and hundreds of Claude/Codex/Git worktrees while blocking folders with `.env` secrets, unmerged changes, or open files.
 - **APFS Clone-Accurate:** Deduplicates macOS copy-on-write clones and hard links, never triggers iCloud downloads, and jumps from `Macintosh HD` to `Home` without rescanning.
 - **Tiny Pure C Footprint:** ~6 MB app bundle using ~65 MiB peak memory on 1.1M files and ~705 MiB on 16.5M files (up to 9x less RAM than Go and Rust tree tools).
-
-![DiskWhere 3D Layers Animation](docs/screenshots/layers.gif)
-
-| Rings (`Kinds` Default) | Layers (Single-Plate Focus) |
-|---|---|
-| ![DiskWhere Rings](docs/screenshots/rings.png) | ![DiskWhere Single Layer Focus](docs/screenshots/layers-focused.png) |
 
 ## Benchmarks
 

@@ -1333,14 +1333,16 @@ DwError dw_snapshot_list(DwSnapshotDb *db,
     DwError err = DW_OK;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         if (out_list->count == out_list->capacity) {
-            uint32_t new_cap = (out_list->capacity == 0u)
-                                   ? DW_SNAPSHOT_INIT_LIST_CAP
-                                   : (out_list->capacity * 2u);
-            if (new_cap < out_list->capacity ||
-                (size_t)new_cap > SIZE_MAX / sizeof(DwSnapshotMeta)) {
+            size_t new_cap_sz = (out_list->capacity == 0u)
+                                    ? (size_t)DW_SNAPSHOT_INIT_LIST_CAP
+                                    : ((size_t)out_list->capacity * 2u);
+            if (new_cap_sz < (size_t)out_list->capacity ||
+                new_cap_sz > (size_t)UINT32_MAX ||
+                new_cap_sz > SIZE_MAX / sizeof(DwSnapshotMeta)) {
                 err = DW_ERR_OOM;
                 break;
             }
+            uint32_t new_cap = (uint32_t)new_cap_sz;
             DwSnapshotMeta *grown =
                 (DwSnapshotMeta *)realloc(out_list->items,
                                           (size_t)new_cap * sizeof(DwSnapshotMeta));
