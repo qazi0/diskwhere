@@ -30,8 +30,12 @@ jobs:
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
+          EXPECTED_VER="${TAG_NAME#v}"
+          test "$(./build/diskwhere --version)" = "DiskWhere ${EXPECTED_VER}"
           bash scripts/ci_verify.sh ./build/diskwhere --gui
           ./scripts/package_macos_app.sh build build/DiskWhere.app
+          test "$(plutil -extract CFBundleShortVersionString raw -o - build/DiskWhere.app/Contents/Info.plist)" = "${EXPECTED_VER}"
+          test "$(plutil -extract CFBundleVersion raw -o - build/DiskWhere.app/Contents/Info.plist)" = "${EXPECTED_VER}"
           codesign --verify --deep --strict build/DiskWhere.app
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent build/DiskWhere.app "dist/DiskWhere-${TAG_NAME}-macos-arm64.zip"
@@ -58,6 +62,8 @@ jobs:
         run: |
           cmake -S . -B build-cli -DCMAKE_BUILD_TYPE=Release -DDISKWHERE_BUILD_GUI=OFF
           cmake --build build-cli -j
+          EXPECTED_VER="${TAG_NAME#v}"
+          test "$(./build-cli/diskwhere --version)" = "DiskWhere ${EXPECTED_VER}"
           bash scripts/ci_verify.sh ./build-cli/diskwhere
           PKG="DiskWhere-${TAG_NAME}-linux-x86_64-cli"
           mkdir -p "dist/${PKG}"
@@ -100,6 +106,8 @@ jobs:
         run: |
           cmake -G Ninja -S . -B build-win -DCMAKE_BUILD_TYPE=Release
           cmake --build build-win -j
+          EXPECTED_VER="${TAG_NAME#v}"
+          test "$(./build-win/diskwhere.exe --version | tr -d '\r')" = "DiskWhere ${EXPECTED_VER}"
           bash scripts/ci_verify.sh ./build-win/diskwhere.exe
           PKG="DiskWhere-${TAG_NAME}-windows-x86_64"
           mkdir -p "dist/${PKG}"

@@ -6,7 +6,7 @@ Fast, pure C (~7 MB) visual disk space analyzer built for modern dev machines an
 
 ## Install
 
-Download `DiskWhere-v1.0.1-macos-arm64.zip` from [GitHub Releases](https://github.com/qazi0/diskwhere/releases), drag `DiskWhere.app` to `/Applications`, and clear Gatekeeper quarantine once:
+Download `DiskWhere-v1.1.0-macos-arm64.zip` from [GitHub Releases](https://github.com/qazi0/diskwhere/releases), drag `DiskWhere.app` to `/Applications`, and clear Gatekeeper quarantine once:
 
 ```sh
 xattr -cr /Applications/DiskWhere.app
@@ -31,6 +31,7 @@ cmake --build build-cli -j
 
 - **Four Synchronized Views:** Expandable Folder Tree beside Cushion Treemap, colorful Rings, and a 3D Layers stack split by file age so you immediately see what filled up your drive today versus months ago.
 - **Built For The AI-Agent Era:** Surfaces and safely cleans `node_modules`, `.next`, `target`, Docker/Colima VMs, Hugging Face and MLX model weights, and hundreds of Claude/Codex/Git worktrees while blocking folders with `.env` secrets, unmerged changes, or open files.
+- **Instant Incremental Rescans (macOS):** Saves a compact local LZ4 scan cache and queries macOS FSEvents so reopening DiskWhere or clicking `Rescan` only rescans folders that changed since the last scan (`Shift+R` or `--full-scan` forces a full crawl).
 - **APFS Clone-Accurate:** Deduplicates macOS copy-on-write clones and hard links, never triggers iCloud downloads, and jumps from `Macintosh HD` to `Home` without rescanning.
 - **Tiny Pure C Footprint:** ~6 MB app bundle using ~65 MiB peak memory on 1.1M files and ~705 MiB on 16.5M files (up to 9x less RAM than Go and Rust tree tools).
 
@@ -85,6 +86,7 @@ diskwhere import-ncdu tree.ncdu.json         # Terminal report
 | `G` / `B` / `L` | Treemap / Rings / Layers (`M` cycles) |
 | `1` / `2` / `3` | Cleanup / Recent / Kinds lens |
 | `V` / `0` | Cycle Layers (`Flat`, `Stack`, `Spread`) / reset camera |
+| `R` / `Shift+R` | Incremental rescan / Full rescan (ignores cache) |
 | `T` / `D` / `/` | Cleanup & Worktrees / Growth diff / Filter names |
 | `F` / `Space` / `Cmd+C` | Reveal / Quick Look / Copy path |
 | `Cmd+Backspace` / `Shift+Cmd+Backspace` | Trash / Permanent delete (disabled on protected & imported trees) |

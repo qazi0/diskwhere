@@ -191,6 +191,9 @@ typedef struct DwTree {
     bool is_imported; /* External data, never a live cleanup target */
     bool has_growth_diff;
     int64_t growth_baseline_epoch;
+    bool last_scan_incremental;
+    uint64_t last_scan_cached_dirs;
+    uint64_t last_scan_dirty_dirs;
     DwVolumeStats volume;
 
     /* Opaque internal mutex protecting concurrent scan inserts and live UI reads */
@@ -239,6 +242,58 @@ DwError dw_tree_set_root(DwTree *tree, const DwNodeInput *root);
 
 /* Thread-safe. Adds DW_FLAG_* bits found after the node was inserted (never DW_FLAG_DIR). */
 void dw_tree_add_flags(DwTree *tree, DwNodeId node_id, uint32_t extra_flags);
+
+/* Thread-safe. Clears DW_FLAG_* bits on node_id (never DW_FLAG_DIR or DW_FLAG_DELETED). */
+void dw_tree_clear_flags(DwTree *tree, DwNodeId node_id, uint32_t clear_flags);
+
+/*
+ * Thread-safe. Refresh timestamps and non-structural flags on an existing
+ * surviving directory node during an incremental shallow directory rescan.
+ */
+DwError dw_tree_update_dir_meta(DwTree *tree,
+                                DwNodeId node_id,
+                                int64_t birthtime,
+                                int64_t mtime,
+                                uint32_t set_flags,
+                                uint32_t clear_flags);
+
+/* Batch entry for linear-time sorted merge into DW_SIDE_PRIVATE. */
+typedef struct DwFilePrivateUpdate {
+    DwNodeId node_id;
+    uint32_t ordinal; /* Secondary sort key: deterministic last-update-wins across qsort */
+    uint64_t private_size;
+    uint32_t set_flags;
+    uint32_t clear_flags;
+} DwFilePrivateUpdate;
+
+/*
+ * Thread-safe. Apply many private_size and flag updates in a single O(N + M)
+ * sorted linear merge against DW_SIDE_PRIVATE (avoids quadratic memmove).
+ */
+DwError dw_tree_apply_file_private_batch(DwTree *tree,
+                                         DwFilePrivateUpdate *updates,
+                                         uint32_t count);
+
+/*
+ * Bulk-load pre-interned name blocks into a freshly reset tree (count == 1)
+ * so cached name_ref handles remain valid with zero string hashing.
+ * Caller holds tree->lock or owns tree exclusively.
+ */
+DwError dw_tree_adopt_name_blocks(DwTree *tree,
+                                  uint32_t block_count,
+                                  uint32_t last_block_used,
+                                  const uint8_t *flat_bytes,
+                                  size_t total_bytes);
+
+/*
+ * Append a node using a pre-validated name_ref already stored in tree->name_blocks
+ * (caller holds tree->lock or owns tree exclusively). Keeps side columns sorted.
+ */
+DwError dw_tree_append_preinterned(DwTree *tree,
+                                   DwNodeId parent_id,
+                                   uint32_t name_ref,
+                                   const DwNodeInput *input,
+                                   DwNodeId *out_id);
 
 /* ============================================================================
  * Node Accessors
@@ -554,16 +609,26 @@ void dw_growth_seal(DwGrowthMap *map);
  */
 typedef struct DwWorkQueue DwWorkQueue;
 
+#define DW_SHALLOW_NONE UINT32_MAX
+
 typedef struct DwWorkItem {
     DwNodeId dir_node_id;
+    uint32_t shallow_idx; /* DW_SHALLOW_NONE for normal recursive scan */
     uint16_t depth;
     uint16_t pad;
+    uint64_t expected_ino; /* Non-zero for incremental queued dirs: must match fstat() st_ino */
     char *path; /* Heap-allocated UTF-8 directory path; free via dw_wq_item_free() */
 } DwWorkItem;
 
 DwWorkQueue *dw_wq_create(uint32_t initial_cap);
 void dw_wq_destroy(DwWorkQueue *wq);
 DwError dw_wq_push(DwWorkQueue *wq, DwNodeId dir_node_id, uint16_t depth, const char *path);
+DwError dw_wq_push_shallow(DwWorkQueue *wq,
+                           DwNodeId dir_node_id,
+                           uint16_t depth,
+                           uint32_t shallow_idx,
+                           uint64_t expected_ino,
+                           const char *path);
 bool dw_wq_pop(DwWorkQueue *wq, DwWorkItem *out_item);
 void dw_wq_task_done(DwWorkQueue *wq);
 void dw_wq_cancel(DwWorkQueue *wq);

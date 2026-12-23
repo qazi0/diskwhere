@@ -6,11 +6,13 @@
 
 #include "dw_scanner.h"
 #include "dw_platform.h"
+#include "scanner_internal.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
@@ -81,54 +83,26 @@ static inline void dw_record_fatal_error(DW_ATOMIC_U32 *fatal_error, DwError err
                                                   memory_order_relaxed);
 }
 
-/* ============================================================================
- * Package-Internal Scanner Backend Contract (matches scanner.c)
- * ============================================================================ */
-
-typedef struct DwScannerBackendState {
-    uint64_t root_dev;
-    DW_ATOMIC_U32 use_cmnext;
-    DW_ATOMIC_U32 queued_dirs;
-    uint32_t worker_count;
-    uint32_t nofile_cur;
-    bool supports_clone_mapping;
-    bool is_apfs;
-    bool is_volume_root_scan;
-    bool has_snapshots;
-    bool snapshots_probed;
-} DwScannerBackendState;
-
-typedef struct DwScannerWorkerCtx {
-    DwTree *tree;
-    DwWorkQueue *wq;
-    DwDedupTable *hardlink_dedup;
-    DwDedupTable *clone_dedup;
-    DwScanProgress *progress;
-    const DwScanOptions *opts;
-    DwScannerBackendState *backend;
-    DW_ATOMIC_U64 *clone_dedup_saved_bytes;
-    DW_ATOMIC_U64 *hardlink_dedup_saved_bytes;
-    DW_ATOMIC_U32 *fatal_error;
-    uint32_t effective_max_depth;
-} DwScannerWorkerCtx;
-
 typedef struct DwPendingChildDir {
     uint32_t batch_idx;
     const char *name;
     size_t name_off;
     uint16_t name_len;
+    bool is_cache_dir;
 } DwPendingChildDir;
 
 typedef struct DwLocalChildDir {
     DwNodeId node_id;
     size_t name_off;
     uint16_t name_len;
+    bool is_cache_dir;
 } DwLocalChildDir;
 
 typedef struct DwLocalDfsFrame {
     int dirfd;
     DwNodeId dir_node_id;
     uint16_t depth;
+    bool is_cache_dir;
     size_t path_len;
     size_t child_start;
     size_t child_end;
@@ -165,6 +139,15 @@ typedef struct DwScannerWorkerScratch {
     size_t fallback_names_cap;
     size_t *fallback_name_offs;
     uint32_t fallback_name_offs_cap;
+
+    /* Per-batch cache recorder buffers (populated only when cache_recorder != NULL). */
+    uint32_t *batch_dir_bidx;
+    uint32_t *batch_dir_didx;
+    uint64_t *batch_dir_inos;
+    uint32_t batch_dir_inos_cap;
+
+    DwCacheSharedRef *batch_shared_refs;
+    uint32_t batch_shared_cap;
 
     /* The last directory with files held mostly full clones that were already counted. */
     bool clone_heavy;
@@ -377,7 +360,8 @@ static bool dw_fallback_append_name(DwScannerWorkerScratch *scratch,
 static bool dw_local_push_child(DwScannerWorkerScratch *scratch,
                                 DwNodeId node_id,
                                 const char *name,
-                                size_t name_len) {
+                                size_t name_len,
+                                bool is_cache_dir) {
     if (scratch->local_children_len >= scratch->local_children_cap) {
         size_t next_cap = (scratch->local_children_cap == 0u)
                               ? DW_DARWIN_LOCAL_CHILDREN_CAP
@@ -425,6 +409,7 @@ static bool dw_local_push_child(DwScannerWorkerScratch *scratch,
     dst->node_id = node_id;
     dst->name_off = name_off;
     dst->name_len = (uint16_t)name_len;
+    dst->is_cache_dir = is_cache_dir;
     return true;
 }
 
@@ -521,12 +506,41 @@ static DwError dw_darwin_wq_push_dir(DwScannerWorkerCtx *ctx,
     return perr;
 }
 
+static int dw_darwin_str_cmp(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+static uint64_t dw_darwin_hash_sorted_names(char **names, uint32_t count) {
+    if (names == NULL || count == 0u) {
+        return 0u;
+    }
+    if (count > 1u) {
+        qsort(names, count, sizeof(*names), dw_darwin_str_cmp);
+    }
+    uint64_t h = 14695981039346656037ULL;
+    for (uint32_t i = 0u; i < count; i++) {
+        const unsigned char *p = (const unsigned char *)names[i];
+        while (*p != '\0') {
+            h ^= (uint64_t)(*p++);
+            h *= 1099511628211ULL;
+        }
+        h ^= 0xffULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 /*
- * Fast unprivileged APFS snapshot count via fs_snapshot_list(2) (~0.05 ms),
- * falling back to dw_platform_list_apfs_snapshots() (diskutil) if restricted.
+ * Fast unprivileged APFS snapshot count + identity fingerprint via fs_snapshot_list(2)
+ * (~0.05 ms), falling back to dw_platform_list_apfs_snapshots() (diskutil) if restricted.
  */
-static bool dw_probe_apfs_snapshot_count(const char *mount_point, uint32_t *out_count) {
+static bool dw_probe_apfs_snapshots(const char *mount_point,
+                                    uint32_t *out_count,
+                                    uint64_t *out_fingerprint) {
     *out_count = 0u;
+    *out_fingerprint = 0u;
     if (mount_point == NULL || mount_point[0] == '\0') {
         return false;
     }
@@ -536,11 +550,17 @@ static bool dw_probe_apfs_snapshot_count(const char *mount_point, uint32_t *out_
         struct attrlist sal;
         memset(&sal, 0, sizeof(sal));
         sal.bitmapcount = ATTR_BIT_MAP_COUNT;
-        sal.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME;
+        sal.commonattr = ATTR_CMN_RETURNED_ATTRS |
+                         ATTR_CMN_NAME |
+                         ATTR_CMN_OBJID |
+                         ATTR_CMN_FILEID;
 
         uint8_t sbuf[4096];
-        uint32_t total = 0u;
+        char **keys = NULL;
+        uint32_t ncount = 0u;
+        uint32_t ncap = 0u;
         bool ok = true;
+        bool saw_eof = false;
         for (uint32_t iter = 0u; iter < 1024u; iter++) {
             int rc = fs_snapshot_list(mfd, &sal, sbuf, sizeof(sbuf), 0u);
             if (rc < 0) {
@@ -551,17 +571,117 @@ static bool dw_probe_apfs_snapshot_count(const char *mount_point, uint32_t *out_
                 break;
             }
             if (rc == 0) {
+                saw_eof = true;
                 break;
             }
-            if ((uint32_t)rc > UINT32_MAX - total) {
-                total = UINT32_MAX;
+            size_t off = 0u;
+            for (int si = 0; si < rc; si++) {
+                if (off + sizeof(uint32_t) > sizeof(sbuf)) {
+                    ok = false;
+                    break;
+                }
+                uint32_t elen = 0u;
+                memcpy(&elen, sbuf + off, sizeof(elen));
+                if (elen < sizeof(uint32_t) + sizeof(attribute_set_t) ||
+                    (size_t)elen > sizeof(sbuf) - off) {
+                    ok = false;
+                    break;
+                }
+                size_t end = off + (size_t)elen;
+                size_t cur = off + sizeof(uint32_t);
+                off = end;
+
+                attribute_set_t ret;
+                if (!dw_read_unaligned(sbuf, &cur, end, &ret, sizeof(ret))) {
+                    ok = false;
+                    break;
+                }
+                const char *np = "";
+                size_t nlen = 0u;
+                if ((ret.commonattr & ATTR_CMN_NAME) != 0u) {
+                    size_t nref_off = cur;
+                    attrreference_t nref;
+                    if (!dw_read_unaligned(sbuf, &cur, end, &nref, sizeof(nref)) ||
+                        nref.attr_dataoffset < 0 ||
+                        (size_t)nref.attr_dataoffset >= end - nref_off) {
+                        ok = false;
+                        break;
+                    }
+                    size_t nabs = nref_off + (size_t)nref.attr_dataoffset;
+                    if ((size_t)nref.attr_length > end - nabs) {
+                        ok = false;
+                        break;
+                    }
+                    np = (const char *)(sbuf + nabs);
+                    nlen = strnlen(np, (size_t)nref.attr_length);
+                }
+                fsobj_id_t oid = { 0u, 0u };
+                bool has_oid = false;
+                if ((ret.commonattr & ATTR_CMN_OBJID) != 0u) {
+                    if (!dw_read_unaligned(sbuf, &cur, end, &oid, sizeof(oid))) {
+                        ok = false;
+                        break;
+                    }
+                    has_oid = true;
+                }
+                uint64_t sfid = 0u;
+                bool has_sfid = false;
+                if ((ret.commonattr & ATTR_CMN_FILEID) != 0u) {
+                    if (!dw_read_unaligned(sbuf, &cur, end, &sfid, sizeof(sfid))) {
+                        ok = false;
+                        break;
+                    }
+                    has_sfid = true;
+                }
+                /* P0-4: Require immutable snapshot ID (XID/objid or fileid), never name alone. */
+                if (!has_oid && !has_sfid) {
+                    ok = false;
+                    break;
+                }
+                char key_buf[512];
+                int kn = snprintf(key_buf, sizeof(key_buf), "%u:%u:%llu:%.*s",
+                                  (unsigned)oid.fid_objno,
+                                  (unsigned)oid.fid_generation,
+                                  (unsigned long long)sfid,
+                                  (int)((nlen > 384u) ? 384u : nlen),
+                                  np);
+                if (kn <= 0 || (size_t)kn >= sizeof(key_buf)) {
+                    ok = false;
+                    break;
+                }
+                if (ncount == ncap) {
+                    uint32_t next_cap = (ncap == 0u) ? 16u : ncap * 2u;
+                    char **grown = (char **)realloc(keys, (size_t)next_cap * sizeof(*grown));
+                    if (grown == NULL) {
+                        ok = false;
+                        break;
+                    }
+                    keys = grown;
+                    ncap = next_cap;
+                }
+                char *dup = (char *)malloc((size_t)kn + 1u);
+                if (dup == NULL) {
+                    ok = false;
+                    break;
+                }
+                memcpy(dup, key_buf, (size_t)kn + 1u);
+                keys[ncount++] = dup;
+            }
+            if (!ok) {
                 break;
             }
-            total += (uint32_t)rc;
         }
         (void)close(mfd);
+        ok = ok && saw_eof;
         if (ok) {
-            *out_count = total;
+            *out_count = ncount;
+            *out_fingerprint = dw_darwin_hash_sorted_names(keys, ncount);
+        }
+        for (uint32_t i = 0u; i < ncount; i++) {
+            free(keys[i]);
+        }
+        free(keys);
+        if (ok) {
             return true;
         }
     }
@@ -569,9 +689,40 @@ static bool dw_probe_apfs_snapshot_count(const char *mount_point, uint32_t *out_
     DwApfsSnapshotInfo *snaps = NULL;
     uint32_t count = 0u;
     if (dw_platform_list_apfs_snapshots(mount_point, &snaps, &count) == DW_OK) {
+        char **keys = (count > 0u) ? (char **)calloc((size_t)count, sizeof(*keys)) : NULL;
+        bool ok = (count == 0u || keys != NULL);
+        for (uint32_t i = 0u; ok && i < count; i++) {
+            if (snaps[i].uuid[0] == '\0' && snaps[i].xid == 0u) {
+                ok = false;
+                break;
+            }
+            char kbuf[128];
+            int kn = snprintf(kbuf, sizeof(kbuf), "%s:%llu",
+                              snaps[i].uuid,
+                              (unsigned long long)snaps[i].xid);
+            if (kn <= 0 || (size_t)kn >= sizeof(kbuf)) {
+                ok = false;
+                break;
+            }
+            keys[i] = (char *)malloc((size_t)kn + 1u);
+            if (keys[i] == NULL) {
+                ok = false;
+                break;
+            }
+            memcpy(keys[i], kbuf, (size_t)kn + 1u);
+        }
+        if (ok) {
+            *out_count = count;
+            *out_fingerprint = dw_darwin_hash_sorted_names(keys, count);
+        }
+        if (keys != NULL) {
+            for (uint32_t i = 0u; i < count; i++) {
+                free(keys[i]);
+            }
+            free(keys);
+        }
         free(snaps);
-        *out_count = count;
-        return true;
+        return ok;
     }
     return false;
 }
@@ -620,12 +771,35 @@ static bool dw_query_single_cmnext(int dirfd,
 static uint64_t dw_query_single_private_size(int dirfd,
                                              const char *name,
                                              size_t name_len,
-                                             uint64_t fallback_alloc) {
+                                             uint64_t fallback_alloc,
+                                             bool *out_ok) {
     uint64_t raw = 0u;
     if (!dw_query_single_cmnext(dirfd, name, name_len, ATTR_CMNEXT_PRIVATESIZE, &raw)) {
+        if (out_ok != NULL) {
+            *out_ok = false;
+        }
         return fallback_alloc;
     }
+    if (out_ok != NULL) {
+        *out_ok = true;
+    }
     return (raw <= (uint64_t)INT64_MAX) ? raw : 0u;
+}
+
+static bool dw_probe_child_tm_excluded(int parent_fd, const char *name, size_t name_len) {
+    if (name == NULL || name_len == 0u || name_len >= DW_NAME_MAX) {
+        return false;
+    }
+    char name_cstr[DW_NAME_MAX];
+    memcpy(name_cstr, name, name_len);
+    name_cstr[name_len] = '\0';
+    int cfd = openat(parent_fd, name_cstr, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (cfd < 0) {
+        return false;
+    }
+    bool excluded = (fgetxattr(cfd, DW_TM_EXCLUDE_XATTR, NULL, 0u, 0u, 0) >= 0);
+    (void)close(cfd);
+    return excluded;
 }
 
 /* ============================================================================
@@ -695,6 +869,7 @@ DwError dw_scanner_backend_init(const char *root_path,
     }
 
     out_backend->root_dev = (uint64_t)(uint32_t)root_st.st_dev;
+    out_backend->root_file_id = (uint64_t)root_st.st_ino;
     *out_root_birthtime = (int64_t)root_st.st_birthtimespec.tv_sec;
     *out_root_mtime = (int64_t)root_st.st_mtimespec.tv_sec;
     if ((root_st.st_flags & UF_HIDDEN) != 0u) {
@@ -735,6 +910,12 @@ DwError dw_scanner_backend_init(const char *root_path,
                                      ? (out_volume->total_bytes - out_volume->free_bytes)
                                      : 0u;
         out_volume->is_apfs = (strcmp(out_volume->fs_type, "apfs") == 0);
+        out_backend->is_local_fixed_vol =
+            ((sfs.f_flags & MNT_LOCAL) != 0u)
+#ifdef MNT_REMOVABLE
+            && ((sfs.f_flags & MNT_REMOVABLE) == 0u)
+#endif
+            ;
 
         char resolved_root[PATH_MAX];
         if (realpath(root_path, resolved_root) != NULL) {
@@ -799,13 +980,26 @@ DwError dw_scanner_backend_init(const char *root_path,
      */
     if (out_volume->is_apfs && out_volume->mount_point[0] != '\0') {
         uint32_t snap_cnt = 0u;
-        if (dw_probe_apfs_snapshot_count(out_volume->mount_point, &snap_cnt)) {
+        uint64_t snap_fp = 0u;
+        if (dw_probe_apfs_snapshots(out_volume->mount_point, &snap_cnt, &snap_fp)) {
             out_volume->snapshot_count = snap_cnt;
             out_backend->has_snapshots = (snap_cnt > 0u);
             out_backend->snapshots_probed = true;
+            out_backend->snapshot_fingerprint = snap_fp;
         } else {
             out_backend->has_snapshots = true;
             out_backend->snapshots_probed = false;
+            out_backend->snapshot_fingerprint = 0u;
+        }
+    }
+
+    char active_cache_dir[DW_PATH_MAX];
+    if (dw_scan_cache_resolve_dir_path(opts, active_cache_dir, sizeof(active_cache_dir))) {
+        struct stat cst;
+        if (stat(active_cache_dir, &cst) == 0 && S_ISDIR(cst.st_mode)) {
+            out_backend->has_cache_dir_id = true;
+            out_backend->cache_dir_dev = (uint64_t)(uint32_t)cst.st_dev;
+            out_backend->cache_dir_ino = (uint64_t)cst.st_ino;
         }
     }
 
@@ -864,7 +1058,109 @@ void dw_scanner_backend_scratch_destroy(DwScannerWorkerScratch *scratch) {
     free(scratch->dfs_path_buf);
     free(scratch->fallback_names);
     free(scratch->fallback_name_offs);
+    free(scratch->batch_dir_bidx);
+    free(scratch->batch_dir_didx);
+    free(scratch->batch_dir_inos);
+    free(scratch->batch_shared_refs);
     free(scratch);
+}
+
+static bool dw_ensure_batch_dir_inos_cap(DwScannerWorkerScratch *scratch, uint32_t needed) {
+    if (needed <= scratch->batch_dir_inos_cap) {
+        return true;
+    }
+    uint32_t ncap = (scratch->batch_dir_inos_cap == 0u) ? 64u : scratch->batch_dir_inos_cap;
+    while (ncap < needed) {
+        if (ncap > UINT32_MAX / 2u) {
+            return false;
+        }
+        ncap *= 2u;
+    }
+    uint32_t *bidx = (uint32_t *)realloc(scratch->batch_dir_bidx, (size_t)ncap * sizeof(*bidx));
+    if (bidx == NULL) {
+        return false;
+    }
+    scratch->batch_dir_bidx = bidx;
+    uint32_t *didx = (uint32_t *)realloc(scratch->batch_dir_didx, (size_t)ncap * sizeof(*didx));
+    if (didx == NULL) {
+        return false;
+    }
+    scratch->batch_dir_didx = didx;
+    uint64_t *inos = (uint64_t *)realloc(scratch->batch_dir_inos, (size_t)ncap * sizeof(*inos));
+    if (inos == NULL) {
+        return false;
+    }
+    scratch->batch_dir_inos = inos;
+    scratch->batch_dir_inos_cap = ncap;
+    return true;
+}
+
+static bool dw_ensure_batch_shared_cap(DwScannerWorkerScratch *scratch, uint32_t needed) {
+    if (needed <= scratch->batch_shared_cap) {
+        return true;
+    }
+    uint32_t ncap = (scratch->batch_shared_cap == 0u) ? 64u : scratch->batch_shared_cap;
+    while (ncap < needed) {
+        if (ncap > UINT32_MAX / 2u) {
+            return false;
+        }
+        ncap *= 2u;
+    }
+    DwCacheSharedRef *grown =
+        (DwCacheSharedRef *)realloc(scratch->batch_shared_refs, (size_t)ncap * sizeof(*grown));
+    if (grown == NULL) {
+        return false;
+    }
+    scratch->batch_shared_refs = grown;
+    scratch->batch_shared_cap = ncap;
+    return true;
+}
+
+static inline bool dw_darwin_recording_active(const DwScannerWorkerCtx *ctx) {
+    return ctx->cache_recorder != NULL && !dw_cache_recorder_has_failed(ctx->cache_recorder);
+}
+
+static void dw_darwin_disable_recording(DwScannerWorkerCtx *ctx) {
+    dw_cache_recorder_mark_failed(ctx->cache_recorder);
+    if (ctx->shallow_table != NULL) {
+        dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
+    }
+}
+
+static DwError dw_darwin_flush_cache_meta(DwScannerWorkerCtx *ctx,
+                                          DwScannerWorkerScratch *scratch,
+                                          DwNodeId first_id,
+                                          uint32_t dir_ino_count,
+                                          uint32_t shared_count) {
+    if (!dw_darwin_recording_active(ctx) || (dir_ino_count == 0u && shared_count == 0u)) {
+        return DW_OK;
+    }
+    if (dir_ino_count > 0u) {
+        dw_tree_lock(ctx->tree);
+        for (uint32_t i = 0u; i < dir_ino_count; i++) {
+            scratch->batch_dir_didx[i] =
+                dw_tree_dir_index(ctx->tree, first_id + scratch->batch_dir_bidx[i]);
+        }
+        dw_tree_unlock(ctx->tree);
+    }
+    for (uint32_t i = 0u; i < shared_count; i++) {
+        scratch->batch_shared_refs[i].node_id += first_id;
+    }
+    /*
+     * Cache-recorder budget exhaustion is non-fatal (P1-1): on full scans it
+     * disables cache recording/saving while letting the scan finish; on
+     * incremental scans it invalidates the attempt so reconciliation restarts
+     * cleanly as a full scan with recording disabled.
+     */
+    if (dw_cache_recorder_add_batch_meta(ctx->cache_recorder,
+                                         scratch->batch_dir_didx,
+                                         scratch->batch_dir_inos,
+                                         dir_ino_count,
+                                         scratch->batch_shared_refs,
+                                         shared_count) != DW_OK) {
+        dw_darwin_disable_recording(ctx);
+    }
+    return DW_OK;
 }
 
 /* ============================================================================
@@ -878,7 +1174,9 @@ static DwError dw_darwin_fallback_flush(DwScannerWorkerCtx *ctx,
                                         const char *dir_path,
                                         size_t parent_len,
                                         uint32_t batch_count,
-                                        uint32_t pending_dir_count) {
+                                        uint32_t pending_dir_count,
+                                        uint32_t dir_ino_count,
+                                        uint32_t shared_count) {
     if (batch_count == 0u) {
         return DW_OK;
     }
@@ -893,6 +1191,10 @@ static DwError dw_darwin_fallback_flush(DwScannerWorkerCtx *ctx,
                                      scratch->batch,
                                      batch_count,
                                      &first_id);
+    if (berr != DW_OK) {
+        return berr;
+    }
+    berr = dw_darwin_flush_cache_meta(ctx, scratch, first_id, dir_ino_count, shared_count);
     if (berr != DW_OK) {
         return berr;
     }
@@ -924,7 +1226,9 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
                                             uint16_t dir_depth,
                                             const char *dir_path,
                                             size_t parent_len,
-                                            int dirfd) {
+                                            int dirfd,
+                                            bool is_cache_dir,
+                                            DwShallowDirInfo *shallow) {
     int dupfd = dup(dirfd);
     if (dupfd < 0) {
         dw_atomic_add_u64(&ctx->progress->errors_other, 1u);
@@ -940,13 +1244,27 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
     uint32_t parent_extra_flags = 0u;
     uint32_t batch_count = 0u;
     uint32_t pending_dir_count = 0u;
+    uint32_t batch_dir_ino_count = 0u;
+    uint32_t batch_shared_count = 0u;
     uint64_t local_files = 0u;
     uint64_t local_bytes = 0u;
     scratch->fallback_names_len = 0u;
 
     DwError result = DW_OK;
     struct dirent *de = NULL;
-    while (!dw_wq_is_cancelled(ctx->wq) && (de = readdir(dp)) != NULL) {
+    for (;;) {
+        if (dw_wq_is_cancelled(ctx->wq)) {
+            break;
+        }
+        errno = 0;
+        de = readdir(dp);
+        if (de == NULL) {
+            if (errno != 0) {
+                dw_atomic_add_u64(&ctx->progress->errors_other, 1u);
+                dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
+            }
+            break;
+        }
         const char *name = de->d_name;
         if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
             continue;
@@ -955,10 +1273,14 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
         if (name_len == 0u || name_len > (size_t)UINT16_MAX) {
             continue;
         }
+        if (is_cache_dir && dw_scan_cache_is_internal_artifact(name, name_len)) {
+            continue;
+        }
 
         struct stat st;
         if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
             int e = errno;
+            dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
             if (e == EPERM || e == EACCES) {
                 dw_atomic_add_u64(&ctx->progress->errors_eperm, 1u);
             } else {
@@ -1012,6 +1334,38 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
             }
         }
 
+        if (is_dir && shallow != NULL) {
+            uint32_t boundary_mask = ctx->backend->is_volume_root_scan
+                                         ? (uint32_t)DW_FLAG_MOUNTPOINT
+                                         : (uint32_t)(DW_FLAG_MOUNTPOINT | DW_FLAG_FIRMLINK);
+            bool blocked = (flags & DW_FLAG_DATALESS) != 0u ||
+                           (ctx->opts->stay_on_filesystem && (flags & boundary_mask) != 0u);
+            DwNodeId survived_id = DW_NODE_NONE;
+            if (!blocked &&
+                dw_shallow_match_and_mark_observed(shallow, name, name_len,
+                                                   (uint64_t)st.st_ino, &survived_id)) {
+                int64_t sbt = (int64_t)st.st_birthtimespec.tv_sec;
+                int64_t smt = (int64_t)st.st_mtimespec.tv_sec;
+                if (sbt <= 0) {
+                    sbt = smt;
+                }
+                uint32_t set_fl = flags & DW_FLAG_HIDDEN;
+                uint32_t clr_fl = (~flags) & DW_FLAG_HIDDEN;
+                if (ctx->opts->check_tm_xattr && dw_is_tm_xattr_candidate(name, name_len)) {
+                    if (dw_probe_child_tm_excluded(dirfd, name, name_len)) {
+                        set_fl |= DW_FLAG_TM_EXCLUDED;
+                    } else {
+                        clr_fl |= DW_FLAG_TM_EXCLUDED;
+                    }
+                }
+                if (dw_tree_update_dir_meta(ctx->tree, survived_id, sbt, smt, set_fl, clr_fl) != DW_OK) {
+                    dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
+                    dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
+                }
+                continue;
+            }
+        }
+
         uint64_t alloc_bytes = 0u;
         uint64_t logical_bytes = 0u;
         uint64_t private_bytes = 0u;
@@ -1031,6 +1385,30 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
                     flags |= DW_FLAG_SPARSE;
                 }
                 if (is_reg && st.st_nlink > 1u) {
+                    const uint64_t raw_alloc = alloc_bytes;
+                    if (dw_darwin_recording_active(ctx)) {
+                        if (!dw_ensure_batch_shared_cap(scratch, batch_shared_count + 1u)) {
+                            dw_darwin_disable_recording(ctx);
+                        } else {
+                            int64_t hbt = (int64_t)st.st_birthtimespec.tv_sec;
+                            int64_t hmt = (int64_t)st.st_mtimespec.tv_sec;
+                            int64_t hacq = (hbt > hmt) ? hbt : hmt;
+                            uint32_t hacq_u32 = (hacq <= 0) ? 0u
+                                                            : ((hacq < (int64_t)UINT32_MAX) ? (uint32_t)hacq : UINT32_MAX);
+                            DwCacheSharedRef *sr = &scratch->batch_shared_refs[batch_shared_count++];
+                            memset(sr, 0, sizeof(*sr));
+                            sr->key_lo = (uint64_t)st.st_ino;
+                            sr->file_id = (uint64_t)st.st_ino;
+                            sr->raw_alloc = raw_alloc;
+                            sr->logical_size = logical_bytes;
+                            sr->node_id = batch_count;
+                            sr->dev_id = (uint32_t)st.st_dev;
+                            sr->link_count = (uint32_t)st.st_nlink;
+                            sr->acquired_time = hacq_u32;
+                            sr->kind = DW_SHARED_KIND_HARDLINK;
+                            sr->from_worker = 1u;
+                        }
+                    }
                     DwError derr = DW_OK;
                     bool is_first = dw_dedup_insert_if_absent(ctx->hardlink_dedup,
                                                               (uint64_t)(uint32_t)st.st_dev,
@@ -1054,8 +1432,19 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
             }
             local_files++;
             local_bytes += alloc_bytes;
-        } else if ((flags & DW_FLAG_DATALESS) != 0u) {
-            dw_atomic_add_u64(&ctx->progress->dataless_skipped, 1u);
+        } else {
+            if (dw_darwin_recording_active(ctx)) {
+                if (!dw_ensure_batch_dir_inos_cap(scratch, batch_dir_ino_count + 1u)) {
+                    dw_darwin_disable_recording(ctx);
+                } else {
+                    scratch->batch_dir_bidx[batch_dir_ino_count] = batch_count;
+                    scratch->batch_dir_inos[batch_dir_ino_count] = (uint64_t)st.st_ino;
+                    batch_dir_ino_count++;
+                }
+            }
+            if ((flags & DW_FLAG_DATALESS) != 0u) {
+                dw_atomic_add_u64(&ctx->progress->dataless_skipped, 1u);
+            }
         }
 
         int64_t bt = (int64_t)st.st_birthtimespec.tv_sec;
@@ -1112,9 +1501,13 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
                                               dir_path,
                                               parent_len,
                                               batch_count,
-                                              pending_dir_count);
+                                              pending_dir_count,
+                                              batch_dir_ino_count,
+                                              batch_shared_count);
             batch_count = 0u;
             pending_dir_count = 0u;
+            batch_dir_ino_count = 0u;
+            batch_shared_count = 0u;
             scratch->fallback_names_len = 0u;
             if (result != DW_OK) {
                 break;
@@ -1130,7 +1523,9 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
                                           dir_path,
                                           parent_len,
                                           batch_count,
-                                          pending_dir_count);
+                                          pending_dir_count,
+                                          batch_dir_ino_count,
+                                          batch_shared_count);
     }
 
     (void)closedir(dp);
@@ -1153,7 +1548,8 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                                      DwScannerWorkerScratch *scratch,
                                      size_t frame_idx,
                                      size_t local_fd_stack_max,
-                                     bool check_tm_candidate) {
+                                     bool check_tm_candidate,
+                                     DwShallowDirInfo *shallow) {
     DwLocalDfsFrame *frame = &scratch->frames[frame_idx];
     const int dirfd = frame->dirfd;
     const DwNodeId dir_node_id = frame->dir_node_id;
@@ -1268,7 +1664,9 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                                                       dir_depth,
                                                       scratch->dfs_path_buf,
                                                       parent_len,
-                                                      dirfd);
+                                                      dirfd,
+                                                      frame->is_cache_dir,
+                                                      shallow);
                 break;
             }
             if (e == EPERM || e == EACCES) {
@@ -1285,6 +1683,8 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
 
         uint32_t batch_count = 0u;
         uint32_t pending_dir_count = 0u;
+        uint32_t batch_dir_ino_count = 0u;
+        uint32_t batch_shared_count = 0u;
         uint64_t batch_files = 0u;
         uint64_t batch_bytes = 0u;
         uint64_t batch_dataless = 0u;
@@ -1362,6 +1762,7 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
             }
 
             if (entry_err != 0u) {
+                dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
                 if (entry_err == EPERM || entry_err == EACCES) {
                     batch_eperm++;
                 } else {
@@ -1375,6 +1776,9 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
             }
             if (name_ptr[0] == '.' &&
                 (name_len == 1u || (name_len == 2u && name_ptr[1] == '.'))) {
+                continue;
+            }
+            if (frame->is_cache_dir && dw_scan_cache_is_internal_artifact(name_ptr, name_len)) {
                 continue;
             }
 
@@ -1547,6 +1951,9 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                 } else {
                     has_ext_flags = dw_query_single_cmnext(dirfd, name_ptr, name_len,
                                                            ATTR_CMNEXT_EXT_FLAGS, &ext_flags);
+                    if (!has_ext_flags) {
+                        dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
+                    }
                 }
             }
 
@@ -1630,6 +2037,57 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
             uint64_t private_bytes = 0u;
 
             if (is_dir) {
+                bool foreign_firmlink_chk =
+                    (node_flags & DW_FLAG_FIRMLINK) != 0u &&
+                    !(ctx->backend->is_volume_root_scan && has_dev_id &&
+                      (uint64_t)(uint32_t)dev_id == ctx->backend->root_dev);
+                bool blocked_chk =
+                    (node_flags & DW_FLAG_DATALESS) != 0u ||
+                    (ctx->opts->stay_on_filesystem &&
+                     ((node_flags & DW_FLAG_MOUNTPOINT) != 0u || foreign_firmlink_chk));
+                if (shallow != NULL && !blocked_chk) {
+                    DwNodeId survived_id = DW_NODE_NONE;
+                    if (dw_shallow_match_and_mark_observed(shallow,
+                                                           name_ptr,
+                                                           name_len,
+                                                           has_file_id ? file_id : 0u,
+                                                           &survived_id)) {
+                        int64_t sbt = has_crtime ? (int64_t)crtime.tv_sec : 0;
+                        int64_t smt = has_modtime ? (int64_t)modtime.tv_sec : 0;
+                        if (sbt <= 0) {
+                            sbt = smt;
+                        }
+                        uint32_t set_fl = node_flags & DW_FLAG_HIDDEN;
+                        uint32_t clr_fl = (~node_flags) & DW_FLAG_HIDDEN;
+                        if (ctx->opts->check_tm_xattr &&
+                            dw_is_tm_xattr_candidate(name_ptr, name_len)) {
+                            if (dw_probe_child_tm_excluded(dirfd, name_ptr, name_len)) {
+                                set_fl |= DW_FLAG_TM_EXCLUDED;
+                            } else {
+                                clr_fl |= DW_FLAG_TM_EXCLUDED;
+                            }
+                        }
+                        if (dw_tree_update_dir_meta(ctx->tree,
+                                                    survived_id,
+                                                    sbt,
+                                                    smt,
+                                                    set_fl,
+                                                    clr_fl) != DW_OK) {
+                            dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
+                            dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
+                        }
+                        continue;
+                    }
+                }
+                if (dw_darwin_recording_active(ctx)) {
+                    if (!dw_ensure_batch_dir_inos_cap(scratch, batch_dir_ino_count + 1u)) {
+                        dw_darwin_disable_recording(ctx);
+                    } else {
+                        scratch->batch_dir_bidx[batch_dir_ino_count] = batch_count;
+                        scratch->batch_dir_inos[batch_dir_ino_count] = has_file_id ? file_id : 0u;
+                        batch_dir_ino_count++;
+                    }
+                }
                 if ((node_flags & DW_FLAG_DATALESS) != 0u) {
                     /* Trap #4: Never descend dataless bundles or directories. */
                     batch_dataless++;
@@ -1657,6 +2115,10 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                         scratch->pending_dirs[pending_dir_count].name = name_ptr;
                         scratch->pending_dirs[pending_dir_count].name_off = 0u;
                         scratch->pending_dirs[pending_dir_count].name_len = (uint16_t)name_len;
+                        scratch->pending_dirs[pending_dir_count].is_cache_dir =
+                            ctx->backend->has_cache_dir_id && has_dev_id && has_file_id &&
+                            (uint64_t)(uint32_t)dev_id == ctx->backend->cache_dir_dev &&
+                            file_id == ctx->backend->cache_dir_ino;
                         pending_dir_count++;
                     }
                 }
@@ -1688,8 +2150,12 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                 } else if (is_reg && has_ext_flags && (ext_flags & EF_SHARES_ALL_BLOCKS) != 0u) {
                     private_bytes = 0u;
                 } else if (is_reg && has_ext_flags && (ext_flags & EF_MAY_SHARE_BLOCKS) != 0u) {
+                    bool priv_ok = true;
                     private_bytes =
-                        dw_query_single_private_size(dirfd, name_ptr, name_len, alloc_bytes);
+                        dw_query_single_private_size(dirfd, name_ptr, name_len, alloc_bytes, &priv_ok);
+                    if (!priv_ok) {
+                        dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
+                    }
                 } else {
                     private_bytes = alloc_bytes;
                 }
@@ -1706,10 +2172,36 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                     }
 
                     uint64_t dev_key = has_dev_id ? (uint64_t)(uint32_t)dev_id : ctx->backend->root_dev;
+                    const uint64_t raw_alloc_for_cache = alloc_bytes;
+                    int64_t rec_bt = has_crtime ? (int64_t)crtime.tv_sec : 0;
+                    int64_t rec_mt = has_modtime ? (int64_t)modtime.tv_sec : 0;
+                    if (rec_bt <= 0) rec_bt = rec_mt;
+                    int64_t rec_acq = (rec_bt > rec_mt) ? rec_bt : rec_mt;
+                    uint32_t rec_acq_u32 =
+                        (rec_acq <= 0) ? 0u
+                                       : ((rec_acq < (int64_t)UINT32_MAX) ? (uint32_t)rec_acq : UINT32_MAX);
                     bool deduped = false;
 
                     /* Trap #1a: Hardlink deduplication on (dev_id, file_id) when linkcount > 1. */
                     if (is_reg && has_link_count && link_count > 1u && has_file_id) {
+                        if (dw_darwin_recording_active(ctx)) {
+                            if (!dw_ensure_batch_shared_cap(scratch, batch_shared_count + 1u)) {
+                                dw_darwin_disable_recording(ctx);
+                            } else {
+                                DwCacheSharedRef *sr = &scratch->batch_shared_refs[batch_shared_count++];
+                                memset(sr, 0, sizeof(*sr));
+                                sr->key_lo = file_id;
+                                sr->file_id = file_id;
+                                sr->raw_alloc = raw_alloc_for_cache;
+                                sr->logical_size = logical_bytes;
+                                sr->node_id = batch_count;
+                                sr->dev_id = (uint32_t)dev_key;
+                                sr->link_count = link_count;
+                                sr->acquired_time = rec_acq_u32;
+                                sr->kind = DW_SHARED_KIND_HARDLINK;
+                                sr->from_worker = 1u;
+                            }
+                        }
                         DwError derr = DW_OK;
                         bool is_first = dw_dedup_insert_if_absent(ctx->hardlink_dedup,
                                                                   dev_key,
@@ -1734,13 +2226,13 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
 
                     /*
                      * Trap #1b: Full APFS CoW clone deduplication ONLY when
-                     * EF_SHARES_ALL_BLOCKS is set. Partially diverged clones
-                     * (EF_MAY_SHARE_BLOCKS without EF_SHARES_ALL_BLOCKS) keep alloc_size.
+                     * EF_SHARES_ALL_BLOCKS is set. Record clone membership even if
+                     * hardlink dedup already fired (P0-3), and record partial clones
+                     * (EF_MAY_SHARE_BLOCKS only) so Step 4 tracks divergence (P0-4).
                      */
-                    if (!deduped && is_reg && has_ext_flags) {
+                    if (is_reg && has_ext_flags) {
                         if ((ext_flags & EF_SHARES_ALL_BLOCKS) != 0u) {
                             if (has_clone_id && clone_id != 0u) {
-                                DwError derr = DW_OK;
                                 uint8_t tag = 0u;
                                 if ((ext_flags & EF_IS_SPARSE) != 0u) {
                                     tag |= DW_CLONE_TAG_SPARSE;
@@ -1748,29 +2240,71 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                                 if ((ext_flags & EF_IS_PURGEABLE) != 0u) {
                                     tag |= DW_CLONE_TAG_PURGEABLE;
                                 }
-                                bool is_first = dw_dedup_insert_tagged(ctx->clone_dedup,
-                                                                       dev_key,
-                                                                       clone_id,
-                                                                       tag,
-                                                                       &derr);
-                                if (derr != DW_OK) {
-                                    dw_record_fatal_error(ctx->fatal_error, derr);
-                                    result = derr;
-                                    break;
-                                }
-                                if (!is_first) {
-                                    node_flags |= DW_FLAG_CLONE_SHARED;
-                                    if (alloc_bytes > 0u) {
-                                        dw_atomic_add_u64(ctx->clone_dedup_saved_bytes, alloc_bytes);
+                                if (dw_darwin_recording_active(ctx)) {
+                                    if (!dw_ensure_batch_shared_cap(scratch, batch_shared_count + 1u)) {
+                                        dw_darwin_disable_recording(ctx);
+                                    } else {
+                                        DwCacheSharedRef *sr =
+                                            &scratch->batch_shared_refs[batch_shared_count++];
+                                        memset(sr, 0, sizeof(*sr));
+                                        sr->key_lo = clone_id;
+                                        sr->file_id = has_file_id ? file_id : 0u;
+                                        sr->raw_alloc = raw_alloc_for_cache;
+                                        sr->logical_size = logical_bytes;
+                                        sr->node_id = batch_count;
+                                        sr->dev_id = (uint32_t)dev_key;
+                                        sr->acquired_time = rec_acq_u32;
+                                        sr->kind = DW_SHARED_KIND_CLONE;
+                                        sr->clone_tag = tag;
+                                        sr->from_worker = 1u;
                                     }
-                                    dw_atomic_add_u64(&ctx->progress->clones_deduped, 1u);
-                                    dir_clone_dups++;
-                                    alloc_bytes = 0u;
-                                    private_bytes = 0u;
+                                }
+                                if (!deduped) {
+                                    DwError derr = DW_OK;
+                                    bool is_first = dw_dedup_insert_tagged(ctx->clone_dedup,
+                                                                           dev_key,
+                                                                           clone_id,
+                                                                           tag,
+                                                                           &derr);
+                                    if (derr != DW_OK) {
+                                        dw_record_fatal_error(ctx->fatal_error, derr);
+                                        result = derr;
+                                        break;
+                                    }
+                                    if (!is_first) {
+                                        node_flags |= DW_FLAG_CLONE_SHARED;
+                                        if (alloc_bytes > 0u) {
+                                            dw_atomic_add_u64(ctx->clone_dedup_saved_bytes, alloc_bytes);
+                                        }
+                                        dw_atomic_add_u64(&ctx->progress->clones_deduped, 1u);
+                                        dir_clone_dups++;
+                                        alloc_bytes = 0u;
+                                        private_bytes = 0u;
+                                    }
                                 }
                             }
                         } else if ((ext_flags & EF_MAY_SHARE_BLOCKS) != 0u) {
-                            node_flags |= DW_FLAG_CLONE_PARTIAL;
+                            if (!deduped) {
+                                node_flags |= DW_FLAG_CLONE_PARTIAL;
+                            }
+                            if (dw_darwin_recording_active(ctx)) {
+                                if (!dw_ensure_batch_shared_cap(scratch, batch_shared_count + 1u)) {
+                                    dw_darwin_disable_recording(ctx);
+                                } else {
+                                    DwCacheSharedRef *sr =
+                                        &scratch->batch_shared_refs[batch_shared_count++];
+                                    memset(sr, 0, sizeof(*sr));
+                                    sr->key_lo = has_clone_id ? clone_id : 0u;
+                                    sr->file_id = has_file_id ? file_id : 0u;
+                                    sr->raw_alloc = raw_alloc_for_cache;
+                                    sr->logical_size = logical_bytes;
+                                    sr->node_id = batch_count;
+                                    sr->dev_id = (uint32_t)dev_key;
+                                    sr->acquired_time = rec_acq_u32;
+                                    sr->kind = DW_SHARED_KIND_PARTIAL;
+                                    sr->from_worker = 1u;
+                                }
+                            }
                         }
                     }
                 }
@@ -1834,6 +2368,15 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                 result = berr;
                 break;
             }
+            berr = dw_darwin_flush_cache_meta(ctx,
+                                              scratch,
+                                              first_id,
+                                              batch_dir_ino_count,
+                                              batch_shared_count);
+            if (berr != DW_OK) {
+                result = berr;
+                break;
+            }
 
             /*
              * Hybrid scheduling: offload top levels (depth <= 2), when global
@@ -1865,7 +2408,11 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                         break;
                     }
                 } else {
-                    if (!dw_local_push_child(scratch, child_id, pd->name, (size_t)pd->name_len)) {
+                    if (!dw_local_push_child(scratch,
+                                             child_id,
+                                             pd->name,
+                                             (size_t)pd->name_len,
+                                             pd->is_cache_dir)) {
                         result = DW_ERR_OOM;
                         break;
                     }
@@ -1915,6 +2462,10 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
         break;
     }
     if (root_fd < 0) {
+        if (item->expected_ino != 0u) {
+            /* P0-6: Planned incremental dir vanished or became unopenable before scan. */
+            dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
+        }
         if (root_open_err == EPERM || root_open_err == EACCES) {
             dw_tree_add_flags(ctx->tree, item->dir_node_id, DW_FLAG_EPERM_SKIPPED);
             dw_atomic_add_u64(&ctx->progress->errors_eperm, 1u);
@@ -1922,6 +2473,84 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
             dw_atomic_add_u64(&ctx->progress->errors_other, 1u);
         }
         return DW_OK;
+    }
+
+    /*
+     * Defense-in-depth on directly queued directories (P0-6, P0-10, P1-26):
+     * Require successful fstat(), verify expected inode for incremental items,
+     * verify filesystem boundary, and refresh the directory's live metadata.
+     */
+    bool root_is_cache_dir =
+        ctx->backend->has_cache_dir_id &&
+        ctx->backend->root_dev == ctx->backend->cache_dir_dev &&
+        ctx->backend->root_file_id == ctx->backend->cache_dir_ino;
+
+    if (item->depth > 0u || item->expected_ino != 0u) {
+        struct stat fst;
+        if (fstat(root_fd, &fst) != 0 || !S_ISDIR(fst.st_mode)) {
+            dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
+            if (item->expected_ino != 0u) {
+                dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
+            }
+            dw_atomic_add_u64(&ctx->progress->errors_other, 1u);
+            (void)close(root_fd);
+            return DW_OK;
+        }
+        if (item->expected_ino != 0u &&
+            ((uint64_t)(uint32_t)fst.st_dev != ctx->backend->root_dev ||
+             (uint64_t)fst.st_ino != item->expected_ino)) {
+            dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
+            (void)close(root_fd);
+            return DW_OK;
+        }
+        root_is_cache_dir = ctx->backend->has_cache_dir_id &&
+                            (uint64_t)(uint32_t)fst.st_dev == ctx->backend->cache_dir_dev &&
+                            (uint64_t)fst.st_ino == ctx->backend->cache_dir_ino;
+        if (item->depth > 0u) {
+            bool foreign_dev = ctx->opts->stay_on_filesystem &&
+                               (uint64_t)(uint32_t)fst.st_dev != ctx->backend->root_dev;
+            bool is_dl = false;
+#ifdef SF_DATALESS
+            is_dl = (fst.st_flags & SF_DATALESS) != 0u;
+#endif
+            bool foreign_fl = false;
+#ifdef SF_FIRMLINK
+            foreign_fl = ctx->opts->stay_on_filesystem &&
+                         (fst.st_flags & SF_FIRMLINK) != 0u &&
+                         !(ctx->backend->is_volume_root_scan &&
+                           (uint64_t)(uint32_t)fst.st_dev == ctx->backend->root_dev);
+#endif
+            if (foreign_dev || is_dl || foreign_fl) {
+                if (item->expected_ino != 0u) {
+                    dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
+                }
+                uint32_t bfl = (foreign_dev ? DW_FLAG_MOUNTPOINT : 0u) |
+                               (is_dl ? DW_FLAG_DATALESS : 0u) |
+                               (foreign_fl ? DW_FLAG_FIRMLINK : 0u);
+                dw_tree_add_flags(ctx->tree, item->dir_node_id, bfl);
+                (void)close(root_fd);
+                return DW_OK;
+            }
+            int64_t dbt = (int64_t)fst.st_birthtimespec.tv_sec;
+            int64_t dmt = (int64_t)fst.st_mtimespec.tv_sec;
+            if (dbt <= 0) {
+                dbt = dmt;
+            }
+            const char *sl = strrchr(item->path, '/');
+            const char *bn = (sl != NULL) ? (sl + 1) : item->path;
+            uint32_t hfl = (bn[0] == '.' || (fst.st_flags & UF_HIDDEN) != 0u) ? DW_FLAG_HIDDEN : 0u;
+            if (dw_tree_update_dir_meta(ctx->tree,
+                                        item->dir_node_id,
+                                        dbt,
+                                        dmt,
+                                        hfl,
+                                        (~hfl) & DW_FLAG_HIDDEN) != DW_OK) {
+                dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
+                if (item->expected_ino != 0u) {
+                    dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
+                }
+            }
+        }
     }
 
     size_t root_path_len = strlen(item->path);
@@ -1941,20 +2570,27 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
     f0->dirfd = root_fd;
     f0->dir_node_id = item->dir_node_id;
     f0->depth = item->depth;
+    f0->is_cache_dir = root_is_cache_dir;
     f0->path_len = root_path_len;
     f0->names_mark = 0u;
     f0->child_start = 0u;
     f0->child_next = 0u;
     f0->child_end = 0u;
 
+    DwShallowDirInfo *shallow =
+        (item->shallow_idx != DW_SHALLOW_NONE)
+            ? dw_shallow_table_get_mut(ctx->shallow_table, item->shallow_idx)
+            : NULL;
     const char *slash0 = strrchr(scratch->dfs_path_buf, '/');
     const char *base0 = (slash0 != NULL) ? (slash0 + 1) : scratch->dfs_path_buf;
     size_t base0_len =
         (slash0 != NULL) ? (root_path_len - (size_t)(base0 - scratch->dfs_path_buf)) : root_path_len;
-    bool root_tm_cand = ctx->opts->check_tm_xattr && item->depth > 0u &&
-                        dw_is_tm_xattr_candidate(base0, base0_len);
+    bool root_tm_cand = ctx->opts->check_tm_xattr &&
+                        ((item->depth > 0u && dw_is_tm_xattr_candidate(base0, base0_len)) ||
+                         (item->depth == 0u && shallow != NULL));
 
-    DwError result = dw_scan_open_dir_bulk(ctx, scratch, 0u, local_fd_stack_max, root_tm_cand);
+    DwError result =
+        dw_scan_open_dir_bulk(ctx, scratch, 0u, local_fd_stack_max, root_tm_cand, shallow);
     f0->child_end = scratch->local_children_len;
     if (result != DW_OK || f0->child_end == f0->child_start) {
         goto cleanup;
@@ -2084,6 +2720,7 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
         cf->dirfd = child_fd;
         cf->dir_node_id = child.node_id;
         cf->depth = child_depth;
+        cf->is_cache_dir = child.is_cache_dir;
         cf->path_len = child_path_len;
         cf->names_mark = scratch->local_child_names_len;
         cf->child_start = scratch->local_children_len;
@@ -2091,7 +2728,7 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
         cf->child_end = scratch->local_children_len;
         stack_len++;
 
-        result = dw_scan_open_dir_bulk(ctx, scratch, child_frame_idx, local_fd_stack_max, child_tm_cand);
+        result = dw_scan_open_dir_bulk(ctx, scratch, child_frame_idx, local_fd_stack_max, child_tm_cand, NULL);
         cf->child_end = scratch->local_children_len;
 
         /* Fast-close leaf directories immediately to keep active FD count minimal. */

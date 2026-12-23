@@ -646,12 +646,13 @@ static DwError dw_platform_spawn_stdin(const char *const *argv,
  */
 
 #if !defined(_WIN32)
-DwError dw_platform_exec_capture(const char *const *argv,
-                                 const char *cwd,
-                                 char **out_stdout,
-                                 size_t *out_len,
-                                 int *out_exit_code,
-                                 size_t max_output_bytes) {
+static DwError dw_platform_exec_capture_ex(const char *const *argv,
+                                           const char *cwd,
+                                           char **out_stdout,
+                                           size_t *out_len,
+                                           int *out_exit_code,
+                                           size_t max_output_bytes,
+                                           bool *out_truncated) {
     if (out_stdout) {
         *out_stdout = NULL;
     }
@@ -660,6 +661,9 @@ DwError dw_platform_exec_capture(const char *const *argv,
     }
     if (out_exit_code) {
         *out_exit_code = -1;
+    }
+    if (out_truncated) {
+        *out_truncated = false;
     }
     if (!argv || !argv[0] || argv[0][0] == '\0') {
         return DW_ERR_INVALID_ARG;
@@ -752,6 +756,7 @@ DwError dw_platform_exec_capture(const char *const *argv,
     }
 
     bool read_failed = false;
+    bool truncated = false;
     char scratch[4096];
     for (;;) {
         ssize_t n = read(pipefd[0], scratch, sizeof(scratch));
@@ -766,9 +771,16 @@ DwError dw_platform_exec_capture(const char *const *argv,
             break;
         }
 
-        if (out_stdout && !oom && buf_len < cap_limit) {
+        if (out_stdout && !oom) {
+            if (buf_len >= cap_limit) {
+                truncated = true;
+                continue;
+            }
             size_t avail = cap_limit - buf_len;
             size_t take = ((size_t)n < avail) ? (size_t)n : avail;
+            if ((size_t)n > avail) {
+                truncated = true;
+            }
             if (buf_len + take + 1u > buf_cap) {
                 size_t max_buf = cap_limit + 1u;
                 size_t new_cap = buf_cap;
@@ -836,7 +848,20 @@ DwError dw_platform_exec_capture(const char *const *argv,
     if (out_len) {
         *out_len = buf_len;
     }
+    if (out_truncated) {
+        *out_truncated = truncated;
+    }
     return DW_OK;
+}
+
+DwError dw_platform_exec_capture(const char *const *argv,
+                                 const char *cwd,
+                                 char **out_stdout,
+                                 size_t *out_len,
+                                 int *out_exit_code,
+                                 size_t max_output_bytes) {
+    return dw_platform_exec_capture_ex(argv, cwd, out_stdout, out_len,
+                                       out_exit_code, max_output_bytes, NULL);
 }
 #else
 static wchar_t *dw_utf8_to_wide(const char *utf8) {
@@ -919,12 +944,13 @@ static bool dw_append_win_arg(wchar_t **buf, size_t *len, size_t *cap, const wch
     return true;
 }
 
-DwError dw_platform_exec_capture(const char *const *argv,
-                                 const char *cwd,
-                                 char **out_stdout,
-                                 size_t *out_len,
-                                 int *out_exit_code,
-                                 size_t max_output_bytes) {
+static DwError dw_platform_exec_capture_ex(const char *const *argv,
+                                           const char *cwd,
+                                           char **out_stdout,
+                                           size_t *out_len,
+                                           int *out_exit_code,
+                                           size_t max_output_bytes,
+                                           bool *out_truncated) {
     if (out_stdout) {
         *out_stdout = NULL;
     }
@@ -933,6 +959,9 @@ DwError dw_platform_exec_capture(const char *const *argv,
     }
     if (out_exit_code) {
         *out_exit_code = -1;
+    }
+    if (out_truncated) {
+        *out_truncated = false;
     }
     if (!argv || !argv[0] || argv[0][0] == '\0') {
         return DW_ERR_INVALID_ARG;
@@ -1023,11 +1052,19 @@ DwError dw_platform_exec_capture(const char *const *argv,
 
     char scratch[4096];
     DWORD got = 0u;
+    bool truncated = false;
     BOOL read_ok;
     while ((read_ok = ReadFile(rd, scratch, (DWORD)sizeof(scratch), &got, NULL)) && got > 0u) {
-        if (out_stdout && !oom && buf_len < cap_limit) {
+        if (out_stdout && !oom) {
+            if (buf_len >= cap_limit) {
+                truncated = true;
+                continue;
+            }
             size_t avail = cap_limit - buf_len;
             size_t take = ((size_t)got < avail) ? (size_t)got : avail;
+            if ((size_t)got > avail) {
+                truncated = true;
+            }
             if (buf_len + take + 1u > buf_cap) {
                 size_t max_buf = cap_limit + 1u;
                 size_t new_cap = buf_cap;
@@ -1086,7 +1123,20 @@ DwError dw_platform_exec_capture(const char *const *argv,
     if (out_len) {
         *out_len = buf_len;
     }
+    if (out_truncated) {
+        *out_truncated = truncated;
+    }
     return DW_OK;
+}
+
+DwError dw_platform_exec_capture(const char *const *argv,
+                                 const char *cwd,
+                                 char **out_stdout,
+                                 size_t *out_len,
+                                 int *out_exit_code,
+                                 size_t max_output_bytes) {
+    return dw_platform_exec_capture_ex(argv, cwd, out_stdout, out_len,
+                                       out_exit_code, max_output_bytes, NULL);
 }
 #endif
 
@@ -2704,26 +2754,31 @@ DwError dw_platform_list_apfs_snapshots(const char *mount_point,
     char *output = NULL;
     size_t output_len = 0u;
     int exit_code = -1;
+    bool truncated = false;
 
-    DwError err = dw_platform_exec_capture(argv, NULL, &output, &output_len,
-                                           &exit_code, 1024u * 1024u);
+    DwError err = dw_platform_exec_capture_ex(argv, NULL, &output, &output_len,
+                                              &exit_code, 1024u * 1024u, &truncated);
     if (err != DW_OK) {
         free(output);
-        return (err == DW_ERR_NOT_FOUND) ? DW_OK : err;
+        return err;
     }
-    if (exit_code != 0 || !output || output_len == 0u ||
-        strstr(output, "No snapshots") != NULL) {
+    if (truncated || exit_code != 0 || !output || output_len == 0u) {
         free(output);
-        return DW_OK;
+        return DW_ERR_IO;
     }
 
     DwApfsSnapshotInfo *items = NULL;
     uint32_t count = 0u;
     uint32_t cap = 0u;
     DwApfsSnapshotInfo *cur = NULL;
+    bool cur_has_xid = false;
+    bool parse_ok = true;
+    bool saw_empty_header = false;
+    bool saw_count_header = false;
+    uint32_t declared_count = 0u;
 
     char *line = output;
-    while (line && *line != '\0') {
+    while (line && *line != '\0' && parse_ok) {
         char *nl = strchr(line, '\n');
         if (nl) {
             *nl = '\0';
@@ -2733,13 +2788,45 @@ DwError dw_platform_list_apfs_snapshots(const char *mount_point,
             line[llen - 1u] = '\0';
         }
 
+        char *raw = dw_trim_ws(line);
+        if (cur == NULL) {
+            if (strncmp(raw, "No snapshots for ", 17) == 0 || strcmp(raw, "No snapshots") == 0) {
+                saw_empty_header = true;
+                line = nl ? (nl + 1) : NULL;
+                continue;
+            }
+            if (strncmp(raw, "Snapshot for ", 13) == 0 || strncmp(raw, "Snapshots for ", 14) == 0) {
+                const char *open = strchr(raw, '(');
+                if (open != NULL) {
+                    char *end = NULL;
+                    errno = 0;
+                    unsigned long long parsed = strtoull(open + 1, &end, 10);
+                    if (errno == 0 && end != open + 1 && end != NULL &&
+                        strcmp(end, " found)") == 0 && parsed <= (unsigned long long)UINT32_MAX) {
+                        saw_count_header = true;
+                        declared_count = (uint32_t)parsed;
+                    }
+                }
+                line = nl ? (nl + 1) : NULL;
+                continue;
+            }
+        }
+
         char *p = line;
         while (*p == ' ' || *p == '\t' || *p == '|') {
             p++;
         }
 
         if (strncmp(p, "+--", 3) == 0) {
+            if (cur != NULL && (cur->uuid[0] == '\0' || !cur_has_xid)) {
+                parse_ok = false;
+                break;
+            }
             char *uuid_str = dw_trim_ws(p + 3);
+            if (uuid_str[0] == '\0') {
+                parse_ok = false;
+                break;
+            }
             if (count == cap) {
                 uint32_t new_cap = (cap == 0u) ? 8u : cap * 2u;
                 if ((size_t)new_cap > SIZE_MAX / sizeof(DwApfsSnapshotInfo)) {
@@ -2759,6 +2846,7 @@ DwError dw_platform_list_apfs_snapshots(const char *mount_point,
             }
             cur = &items[count++];
             memset(cur, 0, sizeof(*cur));
+            cur_has_xid = false;
             (void)dw_copy_str_checked(uuid_str, cur->uuid, sizeof(cur->uuid));
         } else if (cur != NULL) {
             if (strncmp(p, "Name:", 5) == 0) {
@@ -2769,7 +2857,16 @@ DwError dw_platform_list_apfs_snapshots(const char *mount_point,
                 }
             } else if (strncmp(p, "XID:", 4) == 0) {
                 char *val = dw_trim_ws(p + 4);
-                cur->xid = (uint64_t)strtoull(val, NULL, 10);
+                char *end = NULL;
+                errno = 0;
+                unsigned long long xid = strtoull(val, &end, 10);
+                if (errno == 0 && end != val && end != NULL && *end == '\0') {
+                    cur->xid = (uint64_t)xid;
+                    cur_has_xid = true;
+                } else {
+                    parse_ok = false;
+                    break;
+                }
             } else if (strncmp(p, "Purgeable:", 10) == 0) {
                 char *val = dw_trim_ws(p + 10);
                 cur->is_purgeable = dw_str_ieq(val, "Yes") || dw_str_ieq(val, "True");
@@ -2793,6 +2890,21 @@ DwError dw_platform_list_apfs_snapshots(const char *mount_point,
     }
 
     free(output);
+    if (cur != NULL && (cur->uuid[0] == '\0' || !cur_has_xid)) {
+        parse_ok = false;
+    }
+    if (!parse_ok) {
+        free(items);
+        return DW_ERR_PARSE;
+    }
+    if (saw_empty_header && !saw_count_header && count == 0u) {
+        free(items);
+        return DW_OK;
+    }
+    if (!saw_count_header || saw_empty_header || count == 0u || count != declared_count) {
+        free(items);
+        return DW_ERR_PARSE;
+    }
     *out_items = items;
     *out_count = count;
     return DW_OK;
@@ -2939,7 +3051,7 @@ DwError dw_platform_default_font_paths(DwFontPaths *out_paths) {
     return (has_sans || has_mono) ? DW_OK : DW_ERR_NOT_FOUND;
 }
 
-DwError dw_platform_app_data_dir(char *out_buf, size_t out_cap) {
+DwError dw_platform_app_data_dir_path(char *out_buf, size_t out_cap) {
     if (!out_buf || out_cap == 0u) {
         return DW_ERR_INVALID_ARG;
     }
@@ -2953,10 +3065,6 @@ DwError dw_platform_app_data_dir(char *out_buf, size_t out_cap) {
     int n = snprintf(dir, sizeof(dir), "%s/Library/Application Support/DiskWhere", home);
     if (n < 0 || (size_t)n >= sizeof(dir)) {
         return DW_ERR_FULL;
-    }
-    DwError err = dw_mkdir_p(dir, 0700);
-    if (err != DW_OK) {
-        return err;
     }
     return dw_copy_str_checked(dir, out_buf, out_cap);
 
@@ -2972,12 +3080,6 @@ DwError dw_platform_app_data_dir(char *out_buf, size_t out_cap) {
     if (n < 0 || (size_t)n >= sizeof(dir)) {
         return DW_ERR_FULL;
     }
-    wchar_t *wdir = dw_utf8_to_wide(dir);
-    if (!wdir) {
-        return DW_ERR_OOM;
-    }
-    (void)CreateDirectoryW(wdir, NULL);
-    free(wdir);
     return dw_copy_str_checked(dir, out_buf, out_cap);
 
 #else
@@ -2995,12 +3097,30 @@ DwError dw_platform_app_data_dir(char *out_buf, size_t out_cap) {
     if (n < 0 || (size_t)n >= sizeof(dir)) {
         return DW_ERR_FULL;
     }
-    DwError err = dw_mkdir_p(dir, 0700);
+    return dw_copy_str_checked(dir, out_buf, out_cap);
+#endif
+}
+
+DwError dw_platform_app_data_dir(char *out_buf, size_t out_cap) {
+    char dir[DW_PATH_MAX];
+    DwError err = dw_platform_app_data_dir_path(dir, sizeof(dir));
     if (err != DW_OK) {
         return err;
     }
-    return dw_copy_str_checked(dir, out_buf, out_cap);
+#if defined(_WIN32)
+    wchar_t *wdir = dw_utf8_to_wide(dir);
+    if (!wdir) {
+        return DW_ERR_OOM;
+    }
+    (void)CreateDirectoryW(wdir, NULL);
+    free(wdir);
+#else
+    err = dw_mkdir_p(dir, 0700);
+    if (err != DW_OK) {
+        return err;
+    }
 #endif
+    return dw_copy_str_checked(dir, out_buf, out_cap);
 }
 
 DwError dw_platform_default_scan_path(char *out_buf, size_t out_cap) {

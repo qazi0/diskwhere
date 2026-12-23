@@ -94,32 +94,7 @@ static inline void dw_record_fatal_error(DW_ATOMIC_U32 *fatal_error, DwError err
  * Package-Internal Scanner Backend Contract (matches scanner.c)
  * ============================================================================ */
 
-typedef struct DwScannerBackendState {
-    uint64_t root_dev;
-    DW_ATOMIC_U32 use_cmnext;
-    DW_ATOMIC_U32 queued_dirs;
-    uint32_t worker_count;
-    uint32_t nofile_cur;
-    bool supports_clone_mapping;
-    bool is_apfs;
-    bool is_volume_root_scan;
-    bool has_snapshots;
-    bool snapshots_probed;
-} DwScannerBackendState;
-
-typedef struct DwScannerWorkerCtx {
-    DwTree *tree;
-    DwWorkQueue *wq;
-    DwDedupTable *hardlink_dedup;
-    DwDedupTable *clone_dedup;
-    DwScanProgress *progress;
-    const DwScanOptions *opts;
-    DwScannerBackendState *backend;
-    DW_ATOMIC_U64 *clone_dedup_saved_bytes;
-    DW_ATOMIC_U64 *hardlink_dedup_saved_bytes;
-    DW_ATOMIC_U32 *fatal_error;
-    uint32_t effective_max_depth;
-} DwScannerWorkerCtx;
+#include "scanner_internal.h"
 
 typedef struct DwWinPendingDir {
     uint32_t batch_idx;

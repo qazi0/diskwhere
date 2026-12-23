@@ -4,8 +4,8 @@
  * depend on node order, so two builds can be checked for identical results.
  *
  *   cc -std=c17 -O3 -Iinclude scripts/bench_core.c build/libdiskwhere_core.a \
- *      -lsqlite3 -framework CoreFoundation -framework Foundation \
- *      -framework AppKit -lobjc -o /tmp/bench_core
+ *      -lsqlite3 -lcompression -framework CoreFoundation -framework CoreServices \
+ *      -framework Foundation -framework AppKit -lobjc -o /tmp/bench_core
  *   /tmp/bench_core PATH LABEL [REPEATS] [THREADS]
  *
  * Which file of a clone group carries the bytes depends on thread timing, and a
@@ -68,6 +68,8 @@ int main(int argc, char **argv) {
 
     DwTree tree;
     DwScanOptions sopts = dw_scan_options_default();
+    sopts.use_cache = false;
+    sopts.save_cache = false;
     if (argc > 4) {
         sopts.thread_count = (uint32_t)strtoul(argv[4], NULL, 10);
     }

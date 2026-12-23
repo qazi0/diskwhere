@@ -241,6 +241,8 @@ int main(int argc, char **argv) {
     (void)requested_gui_only;
     DwUiConfig cfg = dw_ui_config_default();
     bool no_snapshot_explicit = false;
+    bool no_cache_seen = false;
+    bool full_scan_seen = false;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -360,6 +362,26 @@ int main(int argc, char **argv) {
             no_snapshot_explicit = true;
             continue;
         }
+        if (strcmp(arg, "--no-cache") == 0) {
+            no_cache_seen = true;
+            cfg.use_cache = false;
+            cfg.save_cache = false;
+            continue;
+        }
+        if (strcmp(arg, "--full-scan") == 0) {
+            full_scan_seen = true;
+            cfg.use_cache = false;
+            cfg.save_cache = true;
+            continue;
+        }
+        if (strcmp(arg, "--cache-dir") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --cache-dir requires a directory path\n");
+                return 2;
+            }
+            cfg.cache_dir = argv[++i];
+            continue;
+        }
         if (strcmp(arg, "--") == 0) {
             if (i + 1 < argc && cfg.initial_path == NULL) {
                 cfg.initial_path = argv[i + 1];
@@ -376,6 +398,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Error: Unexpected extra positional argument '%s'\n", arg);
             return 2;
         }
+    }
+
+    if (no_cache_seen && full_scan_seen) {
+        fprintf(stderr, "Error: --no-cache and --full-scan cannot be combined\n");
+        return 2;
     }
 
     char default_scan_path[DW_PATH_MAX];

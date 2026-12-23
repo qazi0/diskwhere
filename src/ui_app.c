@@ -179,11 +179,14 @@ static void dw_copy_str(char *dst, size_t dst_cap, const char *src) {
         dst[0] = '\0';
         return;
     }
+    if (dst == src) {
+        return;
+    }
     size_t n = strlen(src);
     if (n >= dst_cap) {
         n = dst_cap - 1u;
     }
-    memcpy(dst, src, n);
+    memmove(dst, src, n);
     dst[n] = '\0';
 }
 
@@ -993,8 +996,11 @@ typedef struct DwUiApp {
     bool running;
     bool screenshot_mode;
     bool auto_save_snapshot;
+    bool use_cache;
+    bool save_cache;
     uint32_t thread_count;    /* Scanner workers, 0 = automatic */
     char snapshot_db_path[DW_PATH_MAX];
+    char cache_dir[DW_PATH_MAX];
 
     /* Core data */
     DwTree tree;
@@ -1009,6 +1015,7 @@ typedef struct DwUiApp {
     double scan_entries_per_sec;   /* EMA smoothed */
     double scan_rate_time;
     uint64_t scan_rate_entries;
+    uint32_t scan_attempt_gen;
     char scan_current_dir[DW_PATH_MAX];
     double scan_done_time;
     bool post_scan_complete;
@@ -4141,6 +4148,15 @@ static void ui_update_scan_estimate(DwUiApp *app, double now) {
     }
 
     uint64_t entries = p->files_scanned + p->dirs_scanned;
+    if (p->attempt_gen != app->scan_attempt_gen || entries < app->scan_rate_entries) {
+        /* Scan restarted (for example incremental fallback to full scan): reset baseline. */
+        app->scan_attempt_gen = p->attempt_gen;
+        app->scan_frac = 0.0f;
+        app->scan_eta_seconds = -1.0;
+        app->scan_entries_per_sec = 0.0;
+        app->scan_rate_time = now;
+        app->scan_rate_entries = entries;
+    }
     double dt = now - app->scan_rate_time;
     if (dt >= 0.1 && entries >= app->scan_rate_entries) {
         double inst = (double)(entries - app->scan_rate_entries) / dt;
@@ -4231,7 +4247,7 @@ static void ui_picker_open(DwUiApp *app) {
 
 static void ui_platters_free_picture(DwPlattersUi *p);
 
-static void ui_start_scan(DwUiApp *app, const char *root_path) {
+static void ui_start_scan_ex(DwUiApp *app, const char *root_path, bool force_full) {
     if (root_path == NULL || root_path[0] == '\0') {
         return;
     }
@@ -4304,6 +4320,7 @@ static void ui_start_scan(DwUiApp *app, const char *root_path) {
     app->scan_entries_per_sec = 0.0;
     app->scan_rate_time = dw_platform_monotonic_seconds();
     app->scan_rate_entries = 0u;
+    app->scan_attempt_gen = 0u;
     app->scan_current_dir[0] = '\0';
     app->scan_est_nodes = ui_previous_scan_nodes(app, root_path);
     uint64_t vol_total, vol_unused, vol_available;
@@ -4326,6 +4343,9 @@ static void ui_start_scan(DwUiApp *app, const char *root_path) {
 
     DwScanOptions sopts = dw_scan_options_default();
     sopts.thread_count = app->thread_count;
+    sopts.use_cache = (!force_full) && app->use_cache;
+    sopts.save_cache = app->save_cache;
+    sopts.cache_dir = (app->cache_dir[0] != '\0') ? app->cache_dir : NULL;
     DwError err = dw_scan_start(root_path, &app->tree, &sopts, &app->scanner);
     if (err != DW_OK) {
         char msg[192];
@@ -4335,10 +4355,16 @@ static void ui_start_scan(DwUiApp *app, const char *root_path) {
         return;
     }
     /* The scanner may rewrite the root (/System/Volumes/Data becomes "/"). */
+    dw_tree_lock(&app->tree);
     dw_copy_str(app->current_root_path, sizeof(app->current_root_path), app->tree.root_path);
+    dw_tree_unlock(&app->tree);
     app->scanning = true;
     app->picker.open = false;
     app->layout_dirty = true;
+}
+
+static void ui_start_scan(DwUiApp *app, const char *root_path) {
+    ui_start_scan_ex(app, root_path, false);
 }
 
 static void ui_poll_scan(DwUiApp *app) {
@@ -4369,6 +4395,19 @@ static void ui_poll_scan(DwUiApp *app) {
         app->scan_done_time = now;
 
         if (final_state == DW_SCAN_DONE && wait_err == DW_OK) {
+            if (app->scan_progress.was_incremental) {
+                char msg[128];
+                if (app->scan_progress.dirty_dirs_rescanned == 0u) {
+                    (void)snprintf(msg, sizeof(msg), "Up To Date In %.2fs",
+                                   app->scan_progress.elapsed_seconds);
+                } else {
+                    (void)snprintf(msg, sizeof(msg), "Updated %llu Changed %s In %.2fs",
+                                   (unsigned long long)app->scan_progress.dirty_dirs_rescanned,
+                                   app->scan_progress.dirty_dirs_rescanned == 1u ? "Folder" : "Folders",
+                                   app->scan_progress.elapsed_seconds);
+                }
+                ui_show_toast(app, DW_TOAST_INFO, msg);
+            }
             ui_begin_post_scan_analysis(app, false);
         } else if (final_state == DW_SCAN_CANCELLED) {
             ui_show_toast(app, DW_TOAST_INFO, "Scan Cancelled");
@@ -9967,7 +10006,7 @@ static void ui_render_tooltips(DwUiApp *app) {
         { r->view_btns[2], "Layers (L)" },
         { r->insp_btns[0], "Cleanup (T)" },
         { r->insp_btns[1], "Worktrees (T)" },
-        { r->rescan_btn, app->picker.open ? "Start Scan (Return)" : "Rescan (R)" },
+        { r->rescan_btn, app->picker.open ? "Start Scan (Return)" : "Rescan (R), Full Scan (Shift+R)" },
         { r->lens_btns[0], "Kinds Lens (3)" },
         { r->lens_btns[1], "Cleanup Lens (1)" },
         { r->lens_btns[2], "Recent Lens (2)" },
@@ -10498,13 +10537,13 @@ static void ui_open_inspector(DwUiApp *app, DwInspectorTab tab) {
     ui_rebuild_filtered_lists(app);
 }
 
-static void ui_rescan_or_cancel(DwUiApp *app) {
+static void ui_rescan_or_cancel(DwUiApp *app, bool force_full) {
     if (app->picker.open) {
         ui_picker_start(app);
     } else if (app->scanning && app->scanner != NULL) {
         dw_scan_cancel(app->scanner);
     } else if (app->current_root_path[0] != '\0') {
-        ui_start_scan(app, app->current_root_path);
+        ui_start_scan_ex(app, app->current_root_path, force_full);
     } else {
         ui_trigger_open_folder(app);
     }
@@ -10549,7 +10588,7 @@ static bool ui_click_toolbar(DwUiApp *app, float mx, float my) {
     } else if (dw_rect_contains(r->nav_fwd_btn, mx, my)) {
         ui_nav_step(app, 1);
     } else if (dw_rect_contains(r->rescan_btn, mx, my)) {
-        ui_rescan_or_cancel(app);
+        ui_rescan_or_cancel(app, (SDL_GetModState() & SDL_KMOD_SHIFT) != 0);
     } else {
         for (int i = 0; i < DW_VIEW_TABS; ++i) {
             if (dw_rect_contains(r->view_btns[i], mx, my)) {
@@ -11380,7 +11419,9 @@ static void ui_handle_key_down(DwUiApp *app, const SDL_KeyboardEvent *ev) {
         return;
     }
     if (key == SDLK_R && !primary_mod) {
-        ui_rescan_or_cancel(app);
+        if (!ev->repeat) {
+            ui_rescan_or_cancel(app, shift_mod);
+        }
         return;
     }
 
@@ -11652,6 +11693,8 @@ static int ui_run_screenshot_mode(DwUiApp *app, const DwUiConfig *cfg) {
         app->tree_initialized = true;
         DwScanOptions sopts = dw_scan_options_default();
         sopts.thread_count = app->thread_count;
+        sopts.use_cache = false;
+        sopts.save_cache = false;
         DwError serr = dw_scan_sync(app->current_root_path, &app->tree, &sopts, &app->scan_progress);
         if (serr != DW_OK) {
             return 1;
@@ -11714,6 +11757,8 @@ DwUiConfig dw_ui_config_default(void) {
     cfg.window_height = DW_WIN_DEFAULT_H;
     cfg.start_worktrees_tab = false;
     cfg.auto_save_snapshot = true;
+    cfg.use_cache = true;
+    cfg.save_cache = true;
     return cfg;
 }
 
@@ -11737,6 +11782,8 @@ int dw_ui_run(const DwUiConfig *config) {
     app->running = true;
     app->screenshot_mode = (cfg.screenshot_path != NULL && cfg.screenshot_path[0] != '\0');
     app->auto_save_snapshot = app->screenshot_mode ? false : cfg.auto_save_snapshot;
+    app->use_cache = app->screenshot_mode ? false : cfg.use_cache;
+    app->save_cache = app->screenshot_mode ? false : cfg.save_cache;
     app->thread_count = cfg.thread_count;
     ui_apply_start_options(app, &cfg);
     app->hover_node = DW_NODE_NONE;
@@ -11765,6 +11812,9 @@ int dw_ui_run(const DwUiConfig *config) {
 
     if (cfg.snapshot_db_path != NULL && cfg.snapshot_db_path[0] != '\0') {
         dw_copy_str(app->snapshot_db_path, sizeof(app->snapshot_db_path), cfg.snapshot_db_path);
+    }
+    if (cfg.cache_dir != NULL && cfg.cache_dir[0] != '\0') {
+        dw_copy_str(app->cache_dir, sizeof(app->cache_dir), cfg.cache_dir);
     }
 
     if (cfg.initial_path != NULL && cfg.initial_path[0] != '\0') {

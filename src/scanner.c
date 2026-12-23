@@ -13,7 +13,9 @@
 
 #include "dw_scanner.h"
 #include "dw_platform.h"
+#include "scanner_internal.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -52,6 +54,11 @@ static inline void dw_atomic_store_u32(DW_ATOMIC_U32 *p, uint32_t v, int order) 
     (void)InterlockedExchange((volatile LONG *)p, (LONG)v);
 }
 
+static inline void dw_atomic_add_u32(DW_ATOMIC_U32 *p, uint32_t delta, int order) {
+    (void)order;
+    (void)InterlockedExchangeAdd((volatile LONG *)p, (LONG)delta);
+}
+
 static inline void dw_atomic_sub_u32(DW_ATOMIC_U32 *p, uint32_t delta, int order) {
     (void)order;
     (void)InterlockedExchangeAdd((volatile LONG *)p, -(LONG)delta);
@@ -87,6 +94,10 @@ static inline uint32_t dw_atomic_load_u32(const DW_ATOMIC_U32 *p, memory_order o
 
 static inline void dw_atomic_store_u32(DW_ATOMIC_U32 *p, uint32_t v, memory_order order) {
     atomic_store_explicit(p, v, order);
+}
+
+static inline void dw_atomic_add_u32(DW_ATOMIC_U32 *p, uint32_t delta, memory_order order) {
+    (void)atomic_fetch_add_explicit(p, delta, order);
 }
 
 static inline void dw_atomic_sub_u32(DW_ATOMIC_U32 *p, uint32_t delta, memory_order order) {
@@ -224,60 +235,17 @@ static void dw_os_mutex_unlock(dw_os_mutex_t *m) {
 #endif
 
 /* ============================================================================
- * Package-Internal Scanner Backend Contract (matches scanner_*.c)
- * ============================================================================ */
-
-typedef struct DwScannerBackendState {
-    uint64_t root_dev;
-    DW_ATOMIC_U32 use_cmnext;
-    DW_ATOMIC_U32 queued_dirs;
-    uint32_t worker_count;
-    uint32_t nofile_cur;
-    bool supports_clone_mapping;
-    bool is_apfs;
-    bool is_volume_root_scan;
-    bool has_snapshots;
-    bool snapshots_probed;
-} DwScannerBackendState;
-
-typedef struct DwScannerWorkerCtx {
-    DwTree *tree;
-    DwWorkQueue *wq;
-    DwDedupTable *hardlink_dedup;
-    DwDedupTable *clone_dedup;
-    DwScanProgress *progress;
-    const DwScanOptions *opts;
-    DwScannerBackendState *backend;
-    DW_ATOMIC_U64 *clone_dedup_saved_bytes;
-    DW_ATOMIC_U64 *hardlink_dedup_saved_bytes;
-    DW_ATOMIC_U32 *fatal_error;
-    uint32_t effective_max_depth;
-} DwScannerWorkerCtx;
-
-typedef struct DwScannerWorkerScratch DwScannerWorkerScratch;
-
-DwError dw_scanner_backend_init(const char *root_path,
-                                const DwScanOptions *opts,
-                                DwScannerBackendState *out_backend,
-                                DwVolumeStats *out_volume,
-                                int64_t *out_root_birthtime,
-                                int64_t *out_root_mtime,
-                                uint32_t *out_root_flags);
-
-DwScannerWorkerScratch *dw_scanner_backend_scratch_create(void);
-void dw_scanner_backend_scratch_destroy(DwScannerWorkerScratch *scratch);
-
-DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
-                                    DwScannerWorkerScratch *scratch,
-                                    const DwWorkItem *item);
-
-/* ============================================================================
  * DwScanner Session State
  * ============================================================================ */
 
 struct DwScanner {
     DwTree *tree;
     DwScanOptions opts;
+    char cache_dir_copy[DW_PATH_MAX];
+    char logical_root[DW_PATH_MAX];
+    char physical_root[DW_PATH_MAX];
+    DwNodeInput initial_root_input;
+
     DwWorkQueue *wq;
     DwDedupTable *hardlink_dedup;
     DwDedupTable *clone_dedup;
@@ -291,6 +259,11 @@ struct DwScanner {
     DwScannerBackendState backend;
     DwVolumeStats initial_volume;
     DwScannerWorkerCtx worker_ctx;
+    DwScanCacheRecorder *cache_recorder;
+    DwIncrementalState inc_state;
+    uint64_t full_start_event_id;
+    uint8_t volume_uuid[16];
+    bool has_volume_uuid;
 
     uint32_t worker_count;
     double start_time;
@@ -325,6 +298,9 @@ DwScanOptions dw_scan_options_default(void) {
     opts.check_tm_xattr = true;
     opts.detect_git_markers = true;
     opts.query_volume_stats = true;
+    opts.use_cache = true;
+    opts.save_cache = true;
+    opts.cache_dir = NULL;
     return opts;
 }
 
@@ -426,10 +402,78 @@ static void dw_worker_thread_main(void *raw) {
     dw_scanner_backend_scratch_destroy(scratch);
 }
 
-static void dw_coordinator_thread_main(void *raw) {
-    DwScanner *scanner = (DwScanner *)raw;
-    uint32_t nworkers = scanner->worker_count;
+static int dw_snap_str_cmp(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
 
+static bool dw_hash_apfs_snapshots(const DwApfsSnapshotInfo *snaps,
+                                   uint32_t count,
+                                   uint64_t *out_fp) {
+    *out_fp = 0u;
+    if (count == 0u) {
+        return true;
+    }
+    if (snaps == NULL) {
+        return false;
+    }
+    char **keys = (char **)calloc((size_t)count, sizeof(*keys));
+    if (keys == NULL) {
+        return false;
+    }
+    bool ok = true;
+    for (uint32_t i = 0u; i < count; i++) {
+        if (snaps[i].uuid[0] == '\0' && snaps[i].xid == 0u) {
+            ok = false;
+            break;
+        }
+        char buf[128];
+        int n = snprintf(buf, sizeof(buf), "%s:%llu",
+                         snaps[i].uuid,
+                         (unsigned long long)snaps[i].xid);
+        if (n <= 0 || (size_t)n >= sizeof(buf)) {
+            ok = false;
+            break;
+        }
+        keys[i] = (char *)malloc((size_t)n + 1u);
+        if (keys[i] == NULL) {
+            ok = false;
+            break;
+        }
+        memcpy(keys[i], buf, (size_t)n + 1u);
+    }
+    if (ok) {
+        if (count > 1u) {
+            qsort(keys, count, sizeof(*keys), dw_snap_str_cmp);
+        }
+        uint64_t h = 14695981039346656037ULL;
+        for (uint32_t i = 0u; i < count; i++) {
+            const unsigned char *p = (const unsigned char *)keys[i];
+            while (*p != '\0') {
+                h ^= (uint64_t)(*p++);
+                h *= 1099511628211ULL;
+            }
+            h ^= 0xffULL;
+            h *= 1099511628211ULL;
+        }
+        *out_fp = h;
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        free(keys[i]);
+    }
+    free(keys);
+    return ok;
+}
+
+static void dw_coordinator_run_workers(DwScanner *scanner) {
+    uint32_t pending_dirs = dw_atomic_load_u32(&scanner->backend.queued_dirs, DW_MO_RELAXED);
+    if (pending_dirs == 0u ||
+        dw_atomic_load_u32(&scanner->cancel_requested, DW_MO_ACQUIRE) != 0u ||
+        dw_atomic_load_u32(&scanner->fatal_error, DW_MO_ACQUIRE) != (uint32_t)DW_OK) {
+        return;
+    }
+    uint32_t nworkers = scanner->worker_count;
     dw_os_thread_t *workers = (dw_os_thread_t *)calloc((size_t)nworkers, sizeof(*workers));
     uint32_t spawned = 0u;
     if (workers != NULL) {
@@ -439,23 +483,117 @@ static void dw_coordinator_thread_main(void *raw) {
             }
         }
     }
-
-    /* Fallback: if thread creation failed for all workers, execute inline. */
     if (spawned == 0u) {
         dw_worker_thread_main(scanner);
     }
+    for (uint32_t i = 0u; i < spawned; i++) {
+        dw_os_thread_join(workers[i]);
+    }
+    free(workers);
+}
 
-    /*
-     * Query slower volume telemetry (FDA probe, plus APFS snapshots via diskutil
-     * only if the backend did not already probe snapshots fast via syscall)
-     * concurrently while workers are traversing the filesystem.
-     */
+static DwError dw_coordinator_reset_for_full_scan(DwScanner *scanner,
+                                                  bool reinit_backend,
+                                                  bool disable_recorder,
+                                                  uint32_t *io_snap_count,
+                                                  bool *io_snaps_probed,
+                                                  uint64_t *io_snap_fingerprint) {
+    dw_incremental_state_destroy(&scanner->inc_state);
+    scanner->worker_ctx.shallow_table = NULL;
+
+    dw_dedup_clear(scanner->hardlink_dedup);
+    dw_dedup_clear(scanner->clone_dedup);
+
+    if (reinit_backend) {
+        /* P0-7: Refresh backend device, root inode, volume stats, and snapshot fingerprint. */
+        int64_t root_bt = 0;
+        int64_t root_mt = 0;
+        uint32_t root_flags = DW_FLAG_DIR;
+        DwError berr = dw_scanner_backend_init(scanner->physical_root,
+                                               &scanner->opts,
+                                               &scanner->backend,
+                                               &scanner->initial_volume,
+                                               &root_bt,
+                                               &root_mt,
+                                               &root_flags);
+        if (berr != DW_OK) {
+            return berr;
+        }
+        scanner->backend.worker_count = scanner->worker_count;
+        memset(&scanner->initial_root_input, 0, sizeof(scanner->initial_root_input));
+        scanner->initial_root_input.flags = root_flags | DW_FLAG_DIR;
+        scanner->initial_root_input.birthtime = root_bt;
+        scanner->initial_root_input.mtime = root_mt;
+
+        if (io_snap_count != NULL) *io_snap_count = scanner->initial_volume.snapshot_count;
+        if (io_snaps_probed != NULL) *io_snaps_probed = scanner->backend.snapshots_probed;
+        if (io_snap_fingerprint != NULL) *io_snap_fingerprint = scanner->backend.snapshot_fingerprint;
+        if (scanner->opts.save_cache) {
+            scanner->full_start_event_id = dw_scan_cache_current_event_id();
+            scanner->has_volume_uuid =
+                dw_scan_cache_volume_uuid(scanner->backend.root_dev, scanner->volume_uuid);
+        }
+    }
+
+    dw_atomic_store_u32(&scanner->backend.incremental_invalidated, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u32(&scanner->backend.incomplete_read, 0u, DW_MO_RELAXED);
+
+    dw_cache_recorder_destroy(scanner->cache_recorder);
+    scanner->cache_recorder = NULL;
+    if (scanner->opts.save_cache && !disable_recorder) {
+        scanner->cache_recorder = dw_cache_recorder_create();
+        if (scanner->cache_recorder != NULL) {
+            (void)dw_cache_recorder_set_dir_ino(scanner->cache_recorder,
+                                                0u,
+                                                scanner->backend.root_file_id);
+        }
+    }
+    scanner->worker_ctx.cache_recorder = scanner->cache_recorder;
+
+    DwError rerr = dw_tree_reset(scanner->tree, scanner->logical_root);
+    if (rerr == DW_OK) {
+        rerr = dw_tree_set_root(scanner->tree, &scanner->initial_root_input);
+    }
+    if (rerr != DW_OK) {
+        return rerr;
+    }
+    dw_tree_lock(scanner->tree);
+    scanner->tree->volume = scanner->initial_volume;
+    dw_tree_unlock(scanner->tree);
+
+    dw_atomic_store_u64(&scanner->progress.files_scanned, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u64(&scanner->progress.dirs_scanned, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u64(&scanner->progress.bytes_scanned, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u64(&scanner->progress.errors_eperm, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u64(&scanner->progress.errors_other, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u64(&scanner->progress.hardlinks_deduped, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u64(&scanner->progress.clones_deduped, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u64(&scanner->progress.dataless_skipped, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u64(&scanner->progress.cached_dirs_reused, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u64(&scanner->progress.dirty_dirs_rescanned, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u32(&scanner->progress.was_incremental, 0u, DW_MO_RELAXED);
+    dw_atomic_add_u32(&scanner->progress.attempt_gen, 1u, DW_MO_RELEASE);
+    dw_atomic_store_u64(&scanner->clone_dedup_saved_bytes, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u64(&scanner->hardlink_dedup_saved_bytes, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u32(&scanner->backend.queued_dirs, 0u, DW_MO_RELAXED);
+
+    if (scanner->opts.save_cache) {
+        scanner->full_start_event_id = dw_scan_cache_current_event_id();
+    }
+    return DW_OK;
+}
+
+static void dw_coordinator_thread_main(void *raw) {
+    DwScanner *scanner = (DwScanner *)raw;
+
     bool fda_ok = true;
     uint32_t snap_count = scanner->initial_volume.snapshot_count;
+    bool snaps_probed = scanner->backend.snapshots_probed;
+    uint64_t snap_fingerprint = scanner->backend.snapshot_fingerprint;
     if (scanner->opts.query_volume_stats &&
         dw_atomic_load_u32(&scanner->cancel_requested, DW_MO_ACQUIRE) == 0u) {
         fda_ok = dw_platform_check_fda();
-        if (!scanner->backend.snapshots_probed &&
+        if (!snaps_probed &&
             scanner->initial_volume.is_apfs &&
             scanner->initial_volume.mount_point[0] != '\0') {
             DwApfsSnapshotInfo *snaps = NULL;
@@ -463,38 +601,210 @@ static void dw_coordinator_thread_main(void *raw) {
             if (dw_platform_list_apfs_snapshots(scanner->initial_volume.mount_point,
                                                 &snaps,
                                                 &count) == DW_OK) {
-                snap_count = count;
+                uint64_t fp = 0u;
+                if (dw_hash_apfs_snapshots(snaps, count, &fp)) {
+                    snap_count = count;
+                    snap_fingerprint = fp;
+                    snaps_probed = true;
+                    scanner->backend.has_snapshots = (count > 0u);
+                    scanner->backend.snapshots_probed = true;
+                    scanner->backend.snapshot_fingerprint = snap_fingerprint;
+                }
                 free(snaps);
             }
         }
     }
 
-    for (uint32_t i = 0u; i < spawned; i++) {
-        dw_os_thread_join(workers[i]);
+    /* P0-4 & P0-9: Only use/publish persistent FSEvents cache on local fixed volumes with confirmed snapshot probe. */
+    const bool vol_cache_eligible =
+        scanner->backend.is_local_fixed_vol &&
+        (!scanner->initial_volume.is_apfs || snaps_probed);
+    const bool cache_enabled = vol_cache_eligible && (scanner->opts.save_cache || scanner->opts.use_cache);
+    if (cache_enabled) {
+        scanner->cache_recorder = dw_cache_recorder_create();
+        if (scanner->cache_recorder != NULL) {
+            (void)dw_cache_recorder_set_dir_ino(scanner->cache_recorder,
+                                                0u,
+                                                scanner->backend.root_file_id);
+        }
+        scanner->full_start_event_id = dw_scan_cache_current_event_id();
+        scanner->has_volume_uuid =
+            dw_scan_cache_volume_uuid(scanner->backend.root_dev, scanner->volume_uuid);
     }
-    free(workers);
+
+    bool need_full_push = true;
+    if (vol_cache_eligible &&
+        scanner->opts.use_cache &&
+        scanner->cache_recorder != NULL &&
+        !dw_cache_recorder_has_failed(scanner->cache_recorder) &&
+        dw_atomic_load_u32(&scanner->cancel_requested, DW_MO_ACQUIRE) == 0u) {
+        DwError inc_err = dw_scan_cache_prepare_incremental(
+            scanner->logical_root,
+            scanner->physical_root,
+            &scanner->opts,
+            scanner->backend.root_dev,
+            scanner->backend.root_file_id,
+            &scanner->initial_volume,
+            fda_ok,
+            snaps_probed,
+            snap_count,
+            snap_fingerprint,
+            scanner->worker_ctx.effective_max_depth,
+            scanner->tree,
+            scanner->wq,
+            &scanner->backend.queued_dirs,
+            scanner->hardlink_dedup,
+            scanner->clone_dedup,
+            scanner->cache_recorder,
+            &scanner->cancel_requested,
+            &scanner->inc_state);
+        if (inc_err == DW_ERR_CANCELLED) {
+            need_full_push = false;
+        } else if (inc_err != DW_OK) {
+            dw_atomic_store_u32(&scanner->fatal_error, (uint32_t)inc_err, DW_MO_RELEASE);
+            need_full_push = false;
+        } else if (scanner->inc_state.used_incremental) {
+            need_full_push = false;
+            dw_atomic_store_u64(&scanner->progress.files_scanned,
+                                scanner->inc_state.cached_files_reused,
+                                DW_MO_RELAXED);
+            dw_atomic_store_u64(&scanner->progress.dirs_scanned,
+                                scanner->inc_state.cached_dirs_reused,
+                                DW_MO_RELAXED);
+            dw_atomic_store_u64(&scanner->progress.bytes_scanned,
+                                scanner->inc_state.cached_bytes_reused,
+                                DW_MO_RELAXED);
+            dw_atomic_store_u64(&scanner->progress.errors_eperm,
+                                scanner->inc_state.cached_eperm_reused,
+                                DW_MO_RELAXED);
+            dw_atomic_store_u64(&scanner->progress.dataless_skipped,
+                                scanner->inc_state.cached_dataless_reused,
+                                DW_MO_RELAXED);
+            dw_atomic_store_u64(&scanner->progress.hardlinks_deduped,
+                                scanner->inc_state.cached_hardlinks_deduped,
+                                DW_MO_RELAXED);
+            dw_atomic_store_u64(&scanner->progress.clones_deduped,
+                                scanner->inc_state.cached_clones_deduped,
+                                DW_MO_RELAXED);
+            dw_atomic_store_u64(&scanner->progress.cached_dirs_reused,
+                                scanner->inc_state.cached_dirs_reused,
+                                DW_MO_RELAXED);
+            dw_atomic_store_u64(&scanner->progress.dirty_dirs_rescanned,
+                                scanner->inc_state.dirty_dirs_rescanned,
+                                DW_MO_RELAXED);
+            dw_atomic_store_u32(&scanner->progress.was_incremental, 1u, DW_MO_RELAXED);
+            dw_atomic_store_u64(&scanner->hardlink_dedup_saved_bytes,
+                                scanner->inc_state.cached_hardlink_saved,
+                                DW_MO_RELAXED);
+            dw_atomic_store_u64(&scanner->clone_dedup_saved_bytes,
+                                scanner->inc_state.cached_clone_saved,
+                                DW_MO_RELAXED);
+            scanner->worker_ctx.shallow_table = scanner->inc_state.shallow_table;
+        } else {
+            /* Unconditionally reset tree on any incremental fallback, reinitializing backend if root changed (P0-5/P0-16). */
+            bool root_changed =
+                scanner->inc_state.root_identity_changed ||
+                !dw_scan_cache_root_matches(scanner->physical_root,
+                                            scanner->backend.root_dev,
+                                            scanner->backend.root_file_id);
+            bool rec_exhausted =
+                (scanner->cache_recorder != NULL &&
+                 dw_cache_recorder_has_failed(scanner->cache_recorder));
+            DwError rerr = dw_coordinator_reset_for_full_scan(scanner,
+                                                              root_changed,
+                                                              rec_exhausted,
+                                                              &snap_count,
+                                                              &snaps_probed,
+                                                              &snap_fingerprint);
+            if (rerr != DW_OK) {
+                dw_atomic_store_u32(&scanner->fatal_error, (uint32_t)rerr, DW_MO_RELEASE);
+                need_full_push = false;
+            }
+        }
+    }
+
+    scanner->worker_ctx.cache_recorder = scanner->cache_recorder;
+
+    if (need_full_push &&
+        dw_atomic_load_u32(&scanner->cancel_requested, DW_MO_ACQUIRE) == 0u &&
+        dw_atomic_load_u32(&scanner->fatal_error, DW_MO_ACQUIRE) == (uint32_t)DW_OK) {
+        dw_atomic_store_u32(&scanner->backend.queued_dirs, 1u, DW_MO_RELAXED);
+        DwError perr = dw_wq_push(scanner->wq, 0u, 0u, scanner->physical_root);
+        if (perr != DW_OK && perr != DW_ERR_CANCELLED) {
+            dw_atomic_store_u32(&scanner->backend.queued_dirs, 0u, DW_MO_RELAXED);
+            dw_atomic_store_u32(&scanner->fatal_error, (uint32_t)perr, DW_MO_RELEASE);
+        }
+    }
+
+    dw_coordinator_run_workers(scanner);
 
     /*
-     * No worker is left. Drop everything only the scan needed before the rollup and
-     * the analysis allocate anything, so none of it adds to the peak.
+     * Post-worker reconciliation for incremental scans: verifies every survived
+     * shallow child was observed, checks cross-dir new links/clones and hardlink
+     * mutations, and merges sole-survivor/partial private_size refreshes.
+     * On DW_ERR_BUSY, discard incremental state and cleanly restart as full scan!
      */
+    DwError fatal = (DwError)dw_atomic_load_u32(&scanner->fatal_error, DW_MO_ACQUIRE);
+    bool cancelled = (dw_atomic_load_u32(&scanner->cancel_requested, DW_MO_ACQUIRE) != 0u) ||
+                     (fatal == DW_OK && dw_wq_is_cancelled(scanner->wq));
+
+    if (fatal == DW_OK && !cancelled && scanner->inc_state.used_incremental) {
+        bool worker_invalidated =
+            (dw_atomic_load_u32(&scanner->backend.incremental_invalidated, DW_MO_ACQUIRE) != 0u);
+        DwError rec_err = dw_scan_cache_reconcile_post_scan(scanner->tree,
+                                                            scanner->physical_root,
+                                                            scanner->backend.root_dev,
+                                                            scanner->backend.root_file_id,
+                                                            worker_invalidated,
+                                                            scanner->cache_recorder,
+                                                            &scanner->inc_state,
+                                                            &scanner->cancel_requested);
+        if (rec_err == DW_ERR_CANCELLED) {
+            cancelled = true;
+        } else if (rec_err == DW_ERR_BUSY) {
+            bool rec_exhausted =
+                (scanner->cache_recorder != NULL &&
+                 dw_cache_recorder_has_failed(scanner->cache_recorder));
+            DwError rerr = dw_coordinator_reset_for_full_scan(scanner,
+                                                              true,
+                                                              rec_exhausted,
+                                                              &snap_count,
+                                                              &snaps_probed,
+                                                              &snap_fingerprint);
+            if (rerr != DW_OK) {
+                fatal = rerr;
+            } else if (dw_atomic_load_u32(&scanner->cancel_requested, DW_MO_ACQUIRE) == 0u) {
+                dw_atomic_store_u32(&scanner->backend.queued_dirs, 1u, DW_MO_RELAXED);
+                DwError perr = dw_wq_push(scanner->wq, 0u, 0u, scanner->physical_root);
+                if (perr != DW_OK && perr != DW_ERR_CANCELLED) {
+                    dw_atomic_store_u32(&scanner->backend.queued_dirs, 0u, DW_MO_RELAXED);
+                    fatal = perr;
+                } else {
+                    dw_coordinator_run_workers(scanner);
+                    fatal = (DwError)dw_atomic_load_u32(&scanner->fatal_error, DW_MO_ACQUIRE);
+                    cancelled = (dw_atomic_load_u32(&scanner->cancel_requested, DW_MO_ACQUIRE) != 0u) ||
+                                (fatal == DW_OK && dw_wq_is_cancelled(scanner->wq));
+                }
+            }
+        } else if (rec_err != DW_OK) {
+            fatal = rec_err;
+        }
+    }
+
     scanner->worker_ctx.hardlink_dedup = NULL;
     scanner->worker_ctx.clone_dedup = NULL;
+    scanner->worker_ctx.shallow_table = NULL;
+    scanner->worker_ctx.cache_recorder = NULL;
     dw_dedup_destroy(scanner->hardlink_dedup);
     dw_dedup_destroy(scanner->clone_dedup);
     scanner->hardlink_dedup = NULL;
     scanner->clone_dedup = NULL;
+
     dw_tree_lock(scanner->tree);
     dw_tree_shrink_to_fit(scanner->tree);
     dw_tree_unlock(scanner->tree);
     dw_platform_release_free_memory();
 
-    /* Determine the final outcome. */
-    DwError fatal = (DwError)dw_atomic_load_u32(&scanner->fatal_error, DW_MO_ACQUIRE);
-    bool cancelled = (dw_atomic_load_u32(&scanner->cancel_requested, DW_MO_ACQUIRE) != 0u) ||
-                     (fatal == DW_OK && dw_wq_is_cancelled(scanner->wq));
-
-    /* Populate volume telemetry gathered during scan before rollup. */
     uint64_t eperm_cnt = dw_atomic_load_u64(&scanner->progress.errors_eperm, DW_MO_RELAXED);
     uint64_t clone_saved = dw_atomic_load_u64(&scanner->clone_dedup_saved_bytes, DW_MO_RELAXED);
     uint64_t hardlink_saved = dw_atomic_load_u64(&scanner->hardlink_dedup_saved_bytes, DW_MO_RELAXED);
@@ -507,6 +817,12 @@ static void dw_coordinator_thread_main(void *raw) {
         (eperm_cnt > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)eperm_cnt;
     scanner->tree->volume.clone_dedup_saved_bytes = clone_saved;
     scanner->tree->volume.hardlink_dedup_saved_bytes = hardlink_saved;
+    scanner->tree->last_scan_incremental =
+        (dw_atomic_load_u32(&scanner->progress.was_incremental, DW_MO_RELAXED) != 0u);
+    scanner->tree->last_scan_cached_dirs =
+        dw_atomic_load_u64(&scanner->progress.cached_dirs_reused, DW_MO_RELAXED);
+    scanner->tree->last_scan_dirty_dirs =
+        dw_atomic_load_u64(&scanner->progress.dirty_dirs_rescanned, DW_MO_RELAXED);
     dw_tree_unlock(scanner->tree);
 
     DwScanState final_state = DW_SCAN_DONE;
@@ -515,13 +831,12 @@ static void dw_coordinator_thread_main(void *raw) {
     if (fatal != DW_OK) {
         final_state = DW_SCAN_ERROR;
         final_err = fatal;
-    } else if (cancelled) {
+    } else if (cancelled || dw_atomic_load_u32(&scanner->cancel_requested, DW_MO_ACQUIRE) != 0u) {
         final_state = DW_SCAN_CANCELLED;
         final_err = DW_ERR_CANCELLED;
     } else {
         dw_atomic_store_u32(&scanner->progress.state, (uint32_t)DW_SCAN_ROLLING_UP, DW_MO_RELEASE);
 
-        /* Hold tree lock across rollup so concurrent UI polling stays TSan-clean. */
         dw_tree_lock(scanner->tree);
         DwError rollup_err = dw_tree_rollup(scanner->tree);
         dw_tree_unlock(scanner->tree);
@@ -529,8 +844,59 @@ static void dw_coordinator_thread_main(void *raw) {
         if (rollup_err != DW_OK) {
             final_state = DW_SCAN_ERROR;
             final_err = rollup_err;
+        } else if (dw_atomic_load_u32(&scanner->cancel_requested, DW_MO_ACQUIRE) != 0u) {
+            final_state = DW_SCAN_CANCELLED;
+            final_err = DW_ERR_CANCELLED;
+        } else if (scanner->opts.save_cache &&
+                   scanner->backend.is_local_fixed_vol &&
+                   (!scanner->initial_volume.is_apfs || snaps_probed) &&
+                   dw_atomic_load_u32(&scanner->backend.incomplete_read, DW_MO_ACQUIRE) == 0u &&
+                   !scanner->inc_state.skip_cache_save &&
+                   scanner->cache_recorder != NULL &&
+                   !dw_cache_recorder_has_failed(scanner->cache_recorder)) {
+            const uint64_t save_eid = scanner->inc_state.used_incremental
+                                          ? scanner->inc_state.new_event_id
+                                          : scanner->full_start_event_id;
+            const uint8_t *save_uuid = scanner->inc_state.used_incremental
+                                           ? scanner->inc_state.fsevents_uuid
+                                           : scanner->volume_uuid;
+            const bool has_uuid = scanner->inc_state.used_incremental
+                                      ? scanner->inc_state.has_fsevents_uuid
+                                      : scanner->has_volume_uuid;
+            const uint16_t save_gen = scanner->inc_state.used_incremental
+                                          ? scanner->inc_state.next_gen
+                                          : 0u;
+            const uint64_t save_base_names = scanner->inc_state.used_incremental
+                                                 ? scanner->inc_state.base_name_bytes
+                                                 : 0u;
+            DwError save_err = dw_scan_cache_save(scanner->logical_root,
+                                                  scanner->physical_root,
+                                                  &scanner->opts,
+                                                  scanner->backend.root_dev,
+                                                  scanner->backend.root_file_id,
+                                                  save_eid,
+                                                  save_uuid,
+                                                  has_uuid,
+                                                  snaps_probed,
+                                                  snap_fingerprint,
+                                                  save_gen,
+                                                  save_base_names,
+                                                  scanner->tree,
+                                                  scanner->cache_recorder,
+                                                  &scanner->progress,
+                                                  &scanner->cancel_requested);
+            if (save_err == DW_ERR_CANCELLED ||
+                dw_atomic_load_u32(&scanner->cancel_requested, DW_MO_ACQUIRE) != 0u) {
+                final_state = DW_SCAN_CANCELLED;
+                final_err = DW_ERR_CANCELLED;
+            }
         }
     }
+
+    dw_cache_recorder_destroy(scanner->cache_recorder);
+    scanner->cache_recorder = NULL;
+    dw_incremental_state_destroy(&scanner->inc_state);
+    dw_platform_release_free_memory();
 
     scanner->end_time = dw_platform_monotonic_seconds();
     dw_atomic_store_i32(&scanner->progress.last_error, (int32_t)final_err, DW_MO_RELAXED);
@@ -565,6 +931,25 @@ DwError dw_scan_start(const char *root_path,
     }
     scanner->tree = tree;
     scanner->opts = eff_opts;
+    if (eff_opts.cache_dir != NULL && eff_opts.cache_dir[0] != '\0') {
+        size_t clen = strlen(eff_opts.cache_dir);
+        if (clen >= sizeof(scanner->cache_dir_copy)) {
+            free(scanner);
+            return DW_ERR_INVALID_ARG;
+        }
+        memcpy(scanner->cache_dir_copy, eff_opts.cache_dir, clen + 1u);
+        scanner->opts.cache_dir = scanner->cache_dir_copy;
+    } else {
+        scanner->opts.cache_dir = NULL;
+    }
+    size_t lroot_len = strlen(clean_root);
+    size_t proot_len = strlen(physical_root);
+    if (lroot_len >= sizeof(scanner->logical_root) || proot_len >= sizeof(scanner->physical_root)) {
+        free(scanner);
+        return DW_ERR_INVALID_ARG;
+    }
+    memcpy(scanner->logical_root, clean_root, lroot_len + 1u);
+    memcpy(scanner->physical_root, physical_root, proot_len + 1u);
     scanner->worker_count = dw_choose_worker_count(eff_opts.thread_count);
 
     int64_t root_bt = 0;
@@ -599,6 +984,7 @@ DwError dw_scan_start(const char *root_path,
         free(scanner);
         return err;
     }
+    scanner->initial_root_input = root;
     dw_tree_lock(tree);
     tree->volume = scanner->initial_volume;
     dw_tree_unlock(tree);
@@ -644,6 +1030,10 @@ DwError dw_scan_start(const char *root_path,
     dw_atomic_store_u64(&scanner->progress.hardlinks_deduped, 0u, DW_MO_RELAXED);
     dw_atomic_store_u64(&scanner->progress.clones_deduped, 0u, DW_MO_RELAXED);
     dw_atomic_store_u64(&scanner->progress.dataless_skipped, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u64(&scanner->progress.cached_dirs_reused, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u64(&scanner->progress.dirty_dirs_rescanned, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u32(&scanner->progress.was_incremental, 0u, DW_MO_RELAXED);
+    dw_atomic_store_u32(&scanner->progress.attempt_gen, 0u, DW_MO_RELAXED);
     dw_atomic_store_i32(&scanner->progress.last_error, (int32_t)DW_OK, DW_MO_RELAXED);
     dw_atomic_store_u32(&scanner->progress.state, (uint32_t)DW_SCAN_RUNNING, DW_MO_RELEASE);
 
@@ -667,22 +1057,12 @@ DwError dw_scan_start(const char *root_path,
     scanner->worker_ctx.clone_dedup_saved_bytes = &scanner->clone_dedup_saved_bytes;
     scanner->worker_ctx.hardlink_dedup_saved_bytes = &scanner->hardlink_dedup_saved_bytes;
     scanner->worker_ctx.fatal_error = &scanner->fatal_error;
+    scanner->worker_ctx.cache_recorder = NULL;
+    scanner->worker_ctx.shallow_table = NULL;
     scanner->worker_ctx.effective_max_depth = eff_depth;
 
     scanner->backend.worker_count = scanner->worker_count;
-    dw_atomic_store_u32(&scanner->backend.queued_dirs, 1u, DW_MO_RELAXED);
-
-    err = dw_wq_push(scanner->wq, 0u, 0u, physical_root);
-    if (err != DW_OK) {
-        dw_atomic_store_u32(&scanner->backend.queued_dirs, 0u, DW_MO_RELAXED);
-        dw_os_mutex_destroy(&scanner->path_lock);
-        dw_os_mutex_destroy(&scanner->wait_lock);
-        dw_wq_destroy(scanner->wq);
-        dw_dedup_destroy(scanner->hardlink_dedup);
-        dw_dedup_destroy(scanner->clone_dedup);
-        free(scanner);
-        return err;
-    }
+    dw_atomic_store_u32(&scanner->backend.queued_dirs, 0u, DW_MO_RELAXED);
 
     scanner->start_time = dw_platform_monotonic_seconds();
     scanner->end_time = scanner->start_time;
@@ -735,6 +1115,14 @@ void dw_scan_poll_progress(const DwScanner *scanner,
         dw_atomic_load_u64(&scanner->progress.clones_deduped, DW_MO_RELAXED);
     out_progress->dataless_skipped =
         dw_atomic_load_u64(&scanner->progress.dataless_skipped, DW_MO_RELAXED);
+    out_progress->cached_dirs_reused =
+        dw_atomic_load_u64(&scanner->progress.cached_dirs_reused, DW_MO_RELAXED);
+    out_progress->dirty_dirs_rescanned =
+        dw_atomic_load_u64(&scanner->progress.dirty_dirs_rescanned, DW_MO_RELAXED);
+    out_progress->was_incremental =
+        (dw_atomic_load_u32(&scanner->progress.was_incremental, DW_MO_RELAXED) != 0u);
+    out_progress->attempt_gen =
+        dw_atomic_load_u32(&scanner->progress.attempt_gen, DW_MO_ACQUIRE);
 
     double now_sec = (st == DW_SCAN_DONE || st == DW_SCAN_CANCELLED || st == DW_SCAN_ERROR)
                          ? scanner->end_time
@@ -808,6 +1196,8 @@ void dw_scan_destroy(DwScanner *scanner) {
     dw_wq_destroy(scanner->wq);
     dw_dedup_destroy(scanner->hardlink_dedup);
     dw_dedup_destroy(scanner->clone_dedup);
+    dw_cache_recorder_destroy(scanner->cache_recorder);
+    dw_incremental_state_destroy(&scanner->inc_state);
     if (scanner->path_lock_inited) {
         dw_os_mutex_destroy(&scanner->path_lock);
     }

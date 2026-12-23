@@ -93,6 +93,9 @@ DwError dw_platform_default_font_paths(DwFontPaths *out_paths);
 /* Return (and create if needed) the per-user DiskWhere data directory for SQLite snapshots. */
 DwError dw_platform_app_data_dir(char *out_buf, size_t out_cap);
 
+/* Return the per-user DiskWhere data directory path without creating any directories. */
+DwError dw_platform_app_data_dir_path(char *out_buf, size_t out_cap);
+
 /* Return the default scan target path (user home directory, falling back to "/"). */
 DwError dw_platform_default_scan_path(char *out_buf, size_t out_cap);
 

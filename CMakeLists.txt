@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(diskwhere
-    VERSION 1.0.1
+    VERSION 1.1.0
     DESCRIPTION "Cross-platform pure C17 visual disk analyzer"
     LANGUAGES C
 )
@@ -138,6 +138,7 @@ add_library(diskwhere_core STATIC
     src/arena.c
     src/platform.c
     src/scanner.c
+    src/scan_cache.c
     ${DISKWHERE_SCANNER_BACKEND_SRC}
     src/classifier.c
     src/worktree.c
@@ -159,6 +160,10 @@ target_link_libraries(diskwhere_core
     PUBLIC
         Threads::Threads
 )
+
+if(APPLE)
+    target_link_libraries(diskwhere_core PRIVATE "-framework CoreServices" compression)
+endif()
 
 if(UNIX)
     target_link_libraries(diskwhere_core PRIVATE m)

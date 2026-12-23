@@ -994,6 +994,9 @@ static void dw_tree_clear_locked(DwTree *tree) {
     tree->is_imported = false;
     tree->has_growth_diff = false;
     tree->growth_baseline_epoch = 0;
+    tree->last_scan_incremental = false;
+    tree->last_scan_cached_dirs = 0u;
+    tree->last_scan_dirty_dirs = 0u;
     memset(&tree->volume, 0, sizeof(tree->volume));
 }
 
@@ -1266,6 +1269,334 @@ void dw_tree_add_flags(DwTree *tree, DwNodeId node_id, uint32_t extra_flags) {
         dw_node_mut(tree, node_id)->attrs |= extra_flags & DW_FLAG_MASK & ~DW_FLAG_DIR;
     }
     dw_tree_unlock(tree);
+}
+
+void dw_tree_clear_flags(DwTree *tree, DwNodeId node_id, uint32_t clear_flags) {
+    if (!tree || clear_flags == 0u) {
+        return;
+    }
+    const uint32_t safe_mask = clear_flags & DW_FLAG_MASK & ~(DW_FLAG_DIR | DW_FLAG_DELETED);
+    if (safe_mask == 0u) {
+        return;
+    }
+    dw_tree_lock(tree);
+    if (node_id < tree->count) {
+        dw_node_mut(tree, node_id)->attrs &= ~safe_mask;
+    }
+    dw_tree_unlock(tree);
+}
+
+DwError dw_tree_update_dir_meta(DwTree *tree,
+                                DwNodeId node_id,
+                                int64_t birthtime,
+                                int64_t mtime,
+                                uint32_t set_flags,
+                                uint32_t clear_flags) {
+    if (!tree || !tree->lock) {
+        return DW_ERR_INVALID_ARG;
+    }
+    dw_tree_lock(tree);
+    DwError err = DW_ERR_INVALID_ARG;
+    if (node_id < tree->count && dw_tree_is_dir(tree, node_id)) {
+        DwNode *n = dw_node_mut(tree, node_id);
+        const uint32_t safe_clear = clear_flags & DW_FLAG_MASK & ~(DW_FLAG_DIR | DW_FLAG_DELETED);
+        const uint32_t safe_set = set_flags & DW_FLAG_MASK & ~(DW_FLAG_DIR | DW_FLAG_DELETED);
+        n->attrs = (n->attrs & ~safe_clear) | safe_set;
+
+        const int64_t acquired = (birthtime > mtime) ? birthtime : mtime;
+        n->acquired_time = dw_clamp_time(acquired);
+        const uint32_t clamped_mt = dw_clamp_time(mtime);
+        if (clamped_mt != n->acquired_time) {
+            err = dw_store_mtime(tree, node_id, clamped_mt);
+            if (err == DW_OK) {
+                n->attrs |= DW_ATTR_MTIME;
+            }
+        } else {
+            n->attrs &= ~DW_ATTR_MTIME;
+            err = DW_OK;
+        }
+    }
+    dw_tree_unlock(tree);
+    return err;
+}
+
+static int dw_priv_update_cmp(const void *a, const void *b) {
+    const DwFilePrivateUpdate *ua = (const DwFilePrivateUpdate *)a;
+    const DwFilePrivateUpdate *ub = (const DwFilePrivateUpdate *)b;
+    if (ua->node_id != ub->node_id) {
+        return (ua->node_id < ub->node_id) ? -1 : 1;
+    }
+    if (ua->ordinal != ub->ordinal) {
+        return (ua->ordinal < ub->ordinal) ? -1 : 1;
+    }
+    return 0;
+}
+
+DwError dw_tree_apply_file_private_batch(DwTree *tree,
+                                         DwFilePrivateUpdate *updates,
+                                         uint32_t count) {
+    if (!tree || !tree->lock) {
+        return DW_ERR_INVALID_ARG;
+    }
+    if (count == 0u) {
+        return DW_OK;
+    }
+    if (!updates) {
+        return DW_ERR_INVALID_ARG;
+    }
+    if (count > 1u) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            updates[i].ordinal = i;
+        }
+        qsort(updates, count, sizeof(*updates), dw_priv_update_cmp);
+    }
+
+    dw_tree_lock(tree);
+
+    /* Deduplicate sorted updates (last wins) and separate side-column entries. */
+    uint32_t unique_n = 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (unique_n > 0u && updates[unique_n - 1u].node_id == updates[i].node_id) {
+            updates[unique_n - 1u] = updates[i];
+        } else {
+            updates[unique_n++] = updates[i];
+        }
+    }
+
+    DwSideColumn *col = &tree->side[DW_SIDE_PRIVATE];
+    uint32_t need_side = 0u;
+    for (uint32_t i = 0u; i < unique_n; ++i) {
+        DwNodeId nid = updates[i].node_id;
+        if (nid >= tree->count || dw_tree_is_dir(tree, nid)) {
+            continue;
+        }
+        uint64_t alloc = dw_tree_subtree_alloc(tree, nid);
+        if (updates[i].private_size > 0u && updates[i].private_size != alloc) {
+            need_side++;
+        }
+    }
+
+    /* Worst-case merged capacity is col->count + need_side. */
+    if (need_side > UINT32_MAX - col->count) {
+        dw_tree_unlock(tree);
+        return DW_ERR_FULL;
+    }
+    uint32_t max_out = col->count + need_side;
+    DwNodeId *new_ids = NULL;
+    uint64_t *new_vals = NULL;
+    if (max_out > 0u) {
+#if SIZE_MAX <= UINT32_MAX
+        if ((size_t)max_out > SIZE_MAX / sizeof(uint64_t)) {
+            dw_tree_unlock(tree);
+            return DW_ERR_FULL;
+        }
+#endif
+        new_ids = (DwNodeId *)malloc((size_t)max_out * sizeof(*new_ids));
+        new_vals = (uint64_t *)malloc((size_t)max_out * sizeof(*new_vals));
+        if (!new_ids || !new_vals) {
+            free(new_ids);
+            free(new_vals);
+            dw_tree_unlock(tree);
+            return DW_ERR_OOM;
+        }
+    }
+
+    uint32_t ci = 0u;
+    uint32_t ui = 0u;
+    uint32_t out_n = 0u;
+
+    while (ci < col->count || ui < unique_n) {
+        if (ui < unique_n && (updates[ui].node_id >= tree->count || dw_tree_is_dir(tree, updates[ui].node_id))) {
+            ui++;
+            continue;
+        }
+        if (ci < col->count && (ui >= unique_n || col->ids[ci] < updates[ui].node_id)) {
+            if (new_ids != NULL && new_vals != NULL && out_n < max_out) {
+                new_ids[out_n] = col->ids[ci];
+                new_vals[out_n] = col->values[ci];
+                out_n++;
+            }
+            ci++;
+            continue;
+        }
+        const DwFilePrivateUpdate *u = &updates[ui++];
+        if (ci < col->count && col->ids[ci] == u->node_id) {
+            ci++; /* Replaced or removed */
+        }
+        DwNode *n = dw_node_mut(tree, u->node_id);
+        const uint32_t safe_clear = u->clear_flags & DW_FLAG_MASK & ~(DW_FLAG_DIR | DW_FLAG_DELETED);
+        const uint32_t safe_set = u->set_flags & DW_FLAG_MASK & ~(DW_FLAG_DIR | DW_FLAG_DELETED);
+        n->attrs = (n->attrs & ~safe_clear) | safe_set;
+
+        const uint64_t alloc = dw_tree_subtree_alloc(tree, u->node_id);
+        n->attrs &= ~(DW_ATTR_PRIVATE_ALL | DW_ATTR_PRIVATE_SIDE);
+        if (u->private_size == alloc) {
+            n->attrs |= DW_ATTR_PRIVATE_ALL;
+        } else if (u->private_size > 0u) {
+            n->attrs |= DW_ATTR_PRIVATE_SIDE;
+            if (new_ids != NULL && new_vals != NULL && out_n < max_out) {
+                new_ids[out_n] = u->node_id;
+                new_vals[out_n] = u->private_size;
+                out_n++;
+            }
+        }
+    }
+
+    free(col->ids);
+    free(col->values);
+    if (out_n == 0u) {
+        free(new_ids);
+        free(new_vals);
+        col->ids = NULL;
+        col->values = NULL;
+        col->count = 0u;
+        col->cap = 0u;
+    } else {
+        col->ids = new_ids;
+        col->values = new_vals;
+        col->count = out_n;
+        col->cap = max_out;
+    }
+
+    dw_tree_unlock(tree);
+    return DW_OK;
+}
+
+DwError dw_tree_adopt_name_blocks(DwTree *tree,
+                                  uint32_t block_count,
+                                  uint32_t last_block_used,
+                                  const uint8_t *flat_bytes,
+                                  size_t total_bytes) {
+    if (!tree || block_count == 0u || last_block_used == 0u ||
+        last_block_used > DW_NAME_BLOCK_LEN || !flat_bytes) {
+        return DW_ERR_INVALID_ARG;
+    }
+    if (tree->count != 1u || tree->dir_count != 1u) {
+        return DW_ERR_INVALID_ARG;
+    }
+    const size_t expected = (size_t)(block_count - 1u) * DW_NAME_BLOCK_LEN + (size_t)last_block_used;
+    if (total_bytes != expected) {
+        return DW_ERR_INVALID_ARG;
+    }
+    if (flat_bytes[0] != '\0') {
+        return DW_ERR_PARSE;
+    }
+
+    /*
+     * Allocate and populate replacement blocks completely BEFORE mutating tree,
+     * so an OOM failure leaves the existing root name storage untouched.
+     */
+    const char *root_name = NULL;
+    uint16_t root_len = 0u;
+    dw_extract_root_basename(tree->root_path, &root_name, &root_len);
+
+    const uint32_t max_name_blocks = (1u << (32u - DW_NAME_BLOCK_SHIFT));
+    if (block_count >= max_name_blocks) {
+        return DW_ERR_FULL;
+    }
+    const bool need_extra_block = (DW_NAME_BLOCK_LEN - last_block_used) < ((size_t)root_len + 1u);
+    if (need_extra_block && block_count >= max_name_blocks - 1u) {
+        return DW_ERR_FULL;
+    }
+    const uint32_t final_blocks = block_count + (need_extra_block ? 1u : 0u);
+
+    uint32_t new_cap = 16u;
+    while (new_cap < final_blocks) {
+        new_cap *= 2u;
+    }
+    char **new_blocks = (char **)calloc((size_t)new_cap, sizeof(*new_blocks));
+    if (!new_blocks) {
+        return DW_ERR_OOM;
+    }
+
+    for (uint32_t b = 0u; b < final_blocks; ++b) {
+        char *blk = (char *)dw_platform_alloc_pages(DW_NAME_BLOCK_LEN);
+        if (!blk) {
+            for (uint32_t j = 0u; j < b; ++j) {
+                dw_platform_free_pages(new_blocks[j], DW_NAME_BLOCK_LEN);
+            }
+            free(new_blocks);
+            return DW_ERR_OOM;
+        }
+        if (b < block_count) {
+            size_t chunk = (b + 1u < block_count) ? DW_NAME_BLOCK_LEN : (size_t)last_block_used;
+            memcpy(blk, flat_bytes + (size_t)b * DW_NAME_BLOCK_LEN, chunk);
+        }
+        new_blocks[b] = blk;
+    }
+
+    uint32_t root_blk = final_blocks - 1u;
+    uint32_t root_off = need_extra_block ? 0u : last_block_used;
+    memcpy(new_blocks[root_blk] + root_off, root_name, root_len);
+    new_blocks[root_blk][root_off + root_len] = '\0';
+    uint32_t root_ref = (root_blk << DW_NAME_BLOCK_SHIFT) | root_off;
+    uint32_t final_used = root_off + (uint32_t)root_len + 1u;
+
+    /* Commit atomically: free previous blocks only after new blocks are ready. */
+    dw_name_index_free(tree);
+    dw_release_blocks((void **)tree->name_blocks, &tree->name_block_count, 0u, DW_NAME_BLOCK_LEN);
+    free(tree->name_blocks);
+    tree->name_blocks = new_blocks;
+    tree->name_block_count = final_blocks;
+    tree->name_block_cap = new_cap;
+    tree->name_block_used = final_used;
+    dw_node_mut(tree, 0u)->name_ref = root_ref;
+    return DW_OK;
+}
+
+DwError dw_tree_append_preinterned(DwTree *tree,
+                                   DwNodeId parent_id,
+                                   uint32_t name_ref,
+                                   const DwNodeInput *input,
+                                   DwNodeId *out_id) {
+    if (!tree || !input || parent_id >= tree->count || !dw_tree_is_dir(tree, parent_id)) {
+        return DW_ERR_INVALID_ARG;
+    }
+    const uint32_t blk = name_ref >> DW_NAME_BLOCK_SHIFT;
+    const uint32_t off = name_ref & (DW_NAME_BLOCK_LEN - 1u);
+    if (blk >= tree->name_block_count ||
+        (blk + 1u == tree->name_block_count && off >= tree->name_block_used)) {
+        return DW_ERR_INVALID_ARG;
+    }
+    if (tree->count >= DW_MAX_NODES) {
+        return DW_ERR_FULL;
+    }
+    const bool is_dir = (input->flags & DW_FLAG_DIR) != 0u;
+    const DwNodeId id = tree->count;
+    DwError err = dw_reserve_nodes(tree, id + 1u);
+    if (err == DW_OK && is_dir) {
+        err = dw_reserve_dirs(tree, tree->dir_count + 1u);
+    }
+    if (err != DW_OK) {
+        return err;
+    }
+
+    uint32_t side_counts[DW_SIDE_COUNT];
+    for (int k = 0; k < (int)DW_SIDE_COUNT; ++k) {
+        side_counts[k] = tree->side[k].count;
+    }
+    const DwNodeId prev_first = dw_tree_first_child(tree, parent_id);
+    uint8_t type = (uint8_t)DW_FTYPE_OTHER;
+    if (!is_dir && input->file_type < (uint8_t)DW_FTYPE_COUNT) {
+        type = input->file_type;
+    }
+    err = dw_store_node(tree, id, parent_id, prev_first, name_ref, input,
+                        input->flags, type, tree->dir_count);
+    if (err != DW_OK) {
+        for (int k = 0; k < (int)DW_SIDE_COUNT; ++k) {
+            tree->side[k].count = side_counts[k];
+        }
+        return err;
+    }
+    dw_dir_mut(tree, parent_id)->first_child = id;
+    tree->count = id + 1u;
+    if (is_dir) {
+        tree->dir_count++;
+    }
+    if (out_id) {
+        *out_id = id;
+    }
+    return DW_OK;
 }
 
 void dw_class_column_free(uint16_t *column, uint32_t count) {
@@ -1983,10 +2314,12 @@ static DwError dw_wq_grow_locked(DwWorkQueue *wq) {
     return DW_OK;
 }
 
-DwError dw_wq_push(DwWorkQueue *wq,
-                   DwNodeId dir_node_id,
-                   uint16_t depth,
-                   const char *path) {
+DwError dw_wq_push_shallow(DwWorkQueue *wq,
+                           DwNodeId dir_node_id,
+                           uint16_t depth,
+                           uint32_t shallow_idx,
+                           uint64_t expected_ino,
+                           const char *path) {
     if (!wq || !path) {
         return DW_ERR_INVALID_ARG;
     }
@@ -2016,15 +2349,24 @@ DwError dw_wq_push(DwWorkQueue *wq,
     }
 
     uint32_t tail = (wq->head + wq->len) & (wq->cap - 1u);
-    wq->items[tail].dir_node_id = dir_node_id;
-    wq->items[tail].depth       = depth;
-    wq->items[tail].pad         = 0u;
-    wq->items[tail].path        = dup;
+    wq->items[tail].dir_node_id  = dir_node_id;
+    wq->items[tail].shallow_idx  = shallow_idx;
+    wq->items[tail].depth        = depth;
+    wq->items[tail].pad          = 0u;
+    wq->items[tail].expected_ino = expected_ino;
+    wq->items[tail].path         = dup;
     wq->len++;
 
     dw_cond_signal(&wq->cond);
     dw_mutex_unlock(&wq->mutex);
     return DW_OK;
+}
+
+DwError dw_wq_push(DwWorkQueue *wq,
+                   DwNodeId dir_node_id,
+                   uint16_t depth,
+                   const char *path) {
+    return dw_wq_push_shallow(wq, dir_node_id, depth, DW_SHALLOW_NONE, 0u, path);
 }
 
 bool dw_wq_pop(DwWorkQueue *wq, DwWorkItem *out_item) {

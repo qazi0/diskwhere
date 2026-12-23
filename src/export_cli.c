@@ -2150,6 +2150,12 @@ DwError dw_export_diskwhere_json(const DwTree *tree,
     dw_jw_write_i64(&jw, tree->growth_baseline_epoch);
     dw_jw_write_raw(&jw, ",\n    \"growth_delta_bytes\":");
     dw_jw_write_i64(&jw, dw_tree_subtree_growth_delta(tree, 0));
+    dw_jw_write_raw(&jw, ",\n    \"was_incremental\":");
+    dw_jw_write_bool(&jw, tree->last_scan_incremental);
+    dw_jw_write_raw(&jw, ",\n    \"cached_dirs_reused\":");
+    dw_jw_write_u64(&jw, tree->last_scan_cached_dirs);
+    dw_jw_write_raw(&jw, ",\n    \"dirty_dirs_rescanned\":");
+    dw_jw_write_u64(&jw, tree->last_scan_dirty_dirs);
     dw_jw_write_raw(&jw, "\n  }");
 
     /* APFS / Volume summary */
@@ -2993,6 +2999,9 @@ static void dw_cli_print_help(FILE *out) {
             "  --threads N                 Scanner worker thread count (0 = auto)\n"
             "  --max-depth N               Maximum directory recursion depth\n"
             "  --cross-fs                  Cross mountpoint and firmlink boundaries\n"
+            "  --full-scan                 Force full scan from scratch and update local cache\n"
+            "  --no-cache                  Disable reading and writing the local scan cache\n"
+            "  --cache-dir DIR             Override local incremental scan cache directory\n"
             "  --bench                     Run scanner benchmark and print throughput metrics\n"
             "  --top N                     Limit table rows (default: %u)\n"
             "  --min-mb N                  Minimum culprit size in MiB (default: 10)\n"
@@ -3285,6 +3294,7 @@ int dw_cli_run(int argc, char **argv) {
     const char *export_ncdu_path = NULL;
     const char *import_ncdu_path = NULL;
     const char *snapshot_db_path = NULL;
+    const char *cache_dir_path = NULL;
     DwAgeWindow diff_window = DW_AGE_7D;
     uint32_t top_n = DW_DEFAULT_TOP_N;
     uint32_t threads = 0u;
@@ -3297,6 +3307,10 @@ int dw_cli_run(int argc, char **argv) {
     bool prune_safe = false;
     bool dry_run = false;
     bool stay_on_fs = true;
+    bool use_cache = true;
+    bool save_cache = true;
+    bool no_cache_seen = false;
+    bool full_scan_seen = false;
     bool want_culprits = false;
     bool want_worktrees = false;
     bool want_snapshots = false;
@@ -3453,6 +3467,26 @@ int dw_cli_run(int argc, char **argv) {
             stay_on_fs = false;
             continue;
         }
+        if (strcmp(arg, "--no-cache") == 0) {
+            no_cache_seen = true;
+            use_cache = false;
+            save_cache = false;
+            continue;
+        }
+        if (strcmp(arg, "--full-scan") == 0) {
+            full_scan_seen = true;
+            use_cache = false;
+            save_cache = true;
+            continue;
+        }
+        if (strcmp(arg, "--cache-dir") == 0) {
+            if (arg_i + 1 >= argc) {
+                fprintf(stderr, "Error: --cache-dir requires a directory path\n");
+                return 2;
+            }
+            cache_dir_path = argv[++arg_i];
+            continue;
+        }
         if (strcmp(arg, "--bench") == 0) {
             want_bench = true;
             continue;
@@ -3514,6 +3548,11 @@ int dw_cli_run(int argc, char **argv) {
             fprintf(stderr, "Error: Unexpected extra positional argument '%s'\n", arg);
             return 2;
         }
+    }
+
+    if (no_cache_seen && full_scan_seen) {
+        fprintf(stderr, "Error: --no-cache and --full-scan cannot be combined\n");
+        return 2;
     }
 
     int exclusive_modes = (want_snapshots ? 1 : 0) +
@@ -3663,6 +3702,14 @@ int dw_cli_run(int argc, char **argv) {
     scan_opts.thread_count = threads;
     scan_opts.max_depth = max_depth;
     scan_opts.stay_on_filesystem = stay_on_fs;
+    if (mode == DW_CLI_MODE_BENCH) {
+        scan_opts.use_cache = false;
+        scan_opts.save_cache = false;
+    } else {
+        scan_opts.use_cache = use_cache;
+        scan_opts.save_cache = save_cache;
+        scan_opts.cache_dir = cache_dir_path;
+    }
 
     DwScanProgressSnapshot prog;
     memset(&prog, 0, sizeof(prog));
@@ -3676,6 +3723,18 @@ int dw_cli_run(int argc, char **argv) {
                 dw_error_string(err));
         exit_code = 1;
         goto cleanup;
+    }
+
+    if (prog.was_incremental && !json_mode && mode != DW_CLI_MODE_EXPORT_NCDU &&
+        mode != DW_CLI_MODE_BENCH) {
+        fprintf(stderr,
+                "Incremental scan: reused %" PRIu64 " cached folder%s, rescanned %" PRIu64
+                " changed folder%s in %.2fs\n",
+                prog.cached_dirs_reused,
+                prog.cached_dirs_reused == 1u ? "" : "s",
+                prog.dirty_dirs_rescanned,
+                prog.dirty_dirs_rescanned == 1u ? "" : "s",
+                t1 - t0);
     }
 
     if (mode == DW_CLI_MODE_BENCH) {

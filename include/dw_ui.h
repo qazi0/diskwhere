@@ -46,6 +46,7 @@ typedef struct DwUiConfig {
     const char *initial_path;               /* NULL -> launch screen that asks what to scan */
     const char *import_ncdu_path;           /* Optional ncdu JSON file to visualize directly */
     const char *snapshot_db_path;           /* NULL -> default app data snapshot DB */
+    const char *cache_dir;                  /* NULL -> default app data cache directory */
     const char *screenshot_path;            /* Non-NULL enables single-frame image capture mode */
     DwViewMode initial_view;                /* Default: DW_VIEW_TREEMAP */
     DwColorLens initial_lens;               /* Default: DW_LENS_TYPE (Kinds) */
@@ -57,6 +58,8 @@ typedef struct DwUiConfig {
     bool start_worktrees_tab;               /* Legacy alias: if true and initial_tab == 0, opens Worktrees (2) */
     bool open_inspector;                    /* Start with the inspector open on initial_tab (--tab) */
     bool auto_save_snapshot;                /* Default: true in interactive mode, false in screenshot mode */
+    bool use_cache;                         /* Default: true in interactive mode, false in screenshot mode */
+    bool save_cache;                        /* Default: true in interactive mode, false in screenshot mode */
 } DwUiConfig;
 
 DwUiConfig dw_ui_config_default(void);

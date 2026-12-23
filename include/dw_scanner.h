@@ -69,6 +69,9 @@ typedef struct DwScanOptions {
     bool check_tm_xattr;       /* Default true: detect Time Machine exclusion xattr */
     bool detect_git_markers;   /* Default true: tag DW_FLAG_GIT_REPO / DW_FLAG_GIT_WORKTREE */
     bool query_volume_stats;   /* Default true: populate tree->volume and snapshot count */
+    bool use_cache;            /* Default true: reuse local macOS FSEvents scan cache */
+    bool save_cache;           /* Default true: persist local scan cache after completion */
+    const char *cache_dir;     /* NULL -> default app data cache directory */
 } DwScanOptions;
 
 /* Live atomic progress counters updated lock-free by worker threads. */
@@ -81,6 +84,10 @@ typedef struct DwScanProgress {
     DW_ATOMIC_U64 hardlinks_deduped;
     DW_ATOMIC_U64 clones_deduped;
     DW_ATOMIC_U64 dataless_skipped;
+    DW_ATOMIC_U64 cached_dirs_reused;
+    DW_ATOMIC_U64 dirty_dirs_rescanned;
+    DW_ATOMIC_U32 was_incremental;
+    DW_ATOMIC_U32 attempt_gen;
     DW_ATOMIC_U32 state;
     DW_ATOMIC_I32 last_error;
 } DwScanProgress;
@@ -95,9 +102,13 @@ typedef struct DwScanProgressSnapshot {
     uint64_t hardlinks_deduped;
     uint64_t clones_deduped;
     uint64_t dataless_skipped;
+    uint64_t cached_dirs_reused;
+    uint64_t dirty_dirs_rescanned;
     double elapsed_seconds;
+    uint32_t attempt_gen;
     DwScanState state;
     DwError last_error;
+    bool was_incremental;
 } DwScanProgressSnapshot;
 
 /* Opaque asynchronous scan session handle. */

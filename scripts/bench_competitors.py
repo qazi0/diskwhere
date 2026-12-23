@@ -77,10 +77,19 @@ def parse_reported_bytes(tool, stdout_text):
     return None
 
 
+def supports_no_cache(diskwhere_bin):
+    try:
+        p = subprocess.run([diskwhere_bin, "--help"], capture_output=True, text=True, timeout=10)
+        return "--no-cache" in ((p.stdout or "") + (p.stderr or ""))
+    except Exception:
+        return False
+
+
 def build_arms(diskwhere_bin, target_path, threads):
     arms = []
+    no_cache = ["--no-cache"] if supports_no_cache(diskwhere_bin) else []
     arms.append(("diskwhere-scan", [diskwhere_bin, "--bench", "--threads", str(threads), target_path]))
-    arms.append(("diskwhere-full", [diskwhere_bin, "--json", "-o", "-", "--threads", str(threads), target_path]))
+    arms.append(("diskwhere-full", [diskwhere_bin, "--json", "-o", "-", "--threads", str(threads)] + no_cache + [target_path]))
 
     if shutil.which("dua"):
         arms.append(("dua-clones", ["dua", "--format", "bytes", "-t", str(threads), "--deduplicate-apfs-clones", "aggregate", target_path]))

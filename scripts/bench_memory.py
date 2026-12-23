@@ -20,9 +20,17 @@ EXACT = ("total_nodes", "total_files", "total_dirs", "alloc_bytes", "logical_byt
          "recent_24h_bytes", "recent_7d_bytes", "recent_30d_bytes", "recent_90d_bytes")
 
 
-def measure(arm, binary, path):
+def supports_no_cache(binary):
+    try:
+        p = subprocess.run([binary, "--help"], capture_output=True, text=True, timeout=10)
+        return "--no-cache" in ((p.stdout or "") + (p.stderr or ""))
+    except Exception:
+        return False
+
+
+def measure(arm, binary, path, extra_args):
     with tempfile.NamedTemporaryFile(suffix=".json") as out:
-        err = subprocess.run(["/usr/bin/time", "-l", binary, "--json", "-o", out.name, path],
+        err = subprocess.run(["/usr/bin/time", "-l", binary, "--json", "-o", out.name] + extra_args + [path],
                              check=True, capture_output=True, text=True).stderr
         with open(out.name, encoding="utf-8") as f:
             scan = json.load(f)["scan"]
@@ -49,11 +57,12 @@ def main():
     a = ap.parse_args()
 
     arms = {"before": a.before, "after": a.after}
+    extras = {arm: (["--no-cache"] if supports_no_cache(b) else []) for arm, b in arms.items()}
     rows = []
     with open(a.out, "a", encoding="utf-8") as log:
         for i in range(a.pairs):
             for arm in (("before", "after") if i % 2 == 0 else ("after", "before")):
-                rows.append(measure(arm, arms[arm], a.path))
+                rows.append(measure(arm, arms[arm], a.path, extras[arm]))
                 log.write(json.dumps(rows[-1]) + "\n")
     for arm in arms:
         mine = [r for r in rows if r["arm"] == arm]

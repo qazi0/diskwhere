@@ -14,6 +14,21 @@ if [[ ! -x "${BINARY}" ]]; then
     exit 1
 fi
 
+APP_VERSION="$(python3 -c '
+import re, sys
+txt = open(sys.argv[1], "r", encoding="utf-8").read()
+m = re.search(r"project\s*\(\s*diskwhere\b[^)]*\bVERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", txt)
+if not m:
+    sys.exit("Could not parse project VERSION from CMakeLists.txt")
+print(m.group(1))
+' "${REPO_ROOT}/CMakeLists.txt")"
+
+BIN_VERSION="$("${BINARY}" --version | awk '{print $2}')"
+if [[ "${BIN_VERSION}" != "${APP_VERSION}" ]]; then
+    echo "Error: binary version (${BIN_VERSION}) does not match CMakeLists.txt (${APP_VERSION}). Rebuild first." >&2
+    exit 1
+fi
+
 if [[ ! -f "${ICON_ICNS}" ]]; then
     echo "Error: macOS icon not found at ${ICON_ICNS}." >&2
     exit 1
@@ -66,7 +81,7 @@ cat > "${APP_PATH}/Contents/Resources/Credits.rtf" <<'RTF'
 }
 RTF
 
-cat > "${APP_PATH}/Contents/Info.plist" <<'PLIST'
+cat > "${APP_PATH}/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -88,9 +103,9 @@ cat > "${APP_PATH}/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.1</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1.0.1</string>
+    <string>${APP_VERSION}</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>NSHighResolutionCapable</key>
