@@ -1178,7 +1178,7 @@ static DwPlatterView plat_sanitize_view(const DwPlatterView *src) {
         v.cam.azimuth = 0.0f;
     }
     v.cam.elevation = isfinite(src->cam.elevation)
-                          ? plat_clamp(src->cam.elevation, 0.05f, PLAT_PI * 0.5f)
+                          ? plat_clamp(src->cam.elevation, 0.0f, PLAT_PI * 0.5f)
                           : 0.55f;
     v.cam.gap = isfinite(src->cam.gap) ? plat_clamp(src->cam.gap, 0.0f, 4.0f) : 0.0f;
     v.cam.zoom = isfinite(src->cam.zoom) ? plat_clamp(src->cam.zoom, 0.05f, 64.0f) : 1.0f;
@@ -1208,6 +1208,10 @@ static float plat_floor_z(const DwPlatterProjection *p, float gap) {
     return p->z_bot[DW_PLATTER_COUNT - 1u] - 0.05f - 0.35f * gap;
 }
 
+static float plat_cap_z(const DwPlatterProjection *p, float gap) {
+    return p->z_top[0] + fminf(0.012f + gap * 0.20f, 0.07f);
+}
+
 static void plat_setup_projection(DwPlatterProjection *p, const DwPlatterView *view, uint32_t w, uint32_t h) {
     const DwPlatterCamera *cam = &view->cam;
     p->sin_a = sinf(cam->azimuth);
@@ -1222,7 +1226,7 @@ static void plat_setup_projection(DwPlatterProjection *p, const DwPlatterView *v
     p->eye_y = -PLAT_EYE_DIST * p->cos_e;
     p->eye_z = PLAT_EYE_DIST * p->sin_e;
 
-    /* Fit both outer platters into the area that labels leave free */
+    /* Fit both outer platters and the spindle top cap into the area that labels leave free */
     p->focal = 1.0f;
     p->cx = 0.0f;
     p->cy = 0.0f;
@@ -1238,6 +1242,14 @@ static void plat_setup_projection(DwPlatterProjection *p, const DwPlatterView *v
             y0 = (y < y0) ? y : y0;
             y1 = (y > y1) ? y : y1;
         }
+    }
+    float cap_z = plat_cap_z(p, cam->gap);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        float x, y;
+        dw_platters_project(p, (float)i * 0.25f, PLAT_SHAFT_R, cap_z, &x, &y);
+        x1 = (fabsf(x) > x1) ? fabsf(x) : x1;
+        y0 = (y < y0) ? y : y0;
+        y1 = (y > y1) ? y : y1;
     }
     float room_w = (float)w - view->inset_l - view->inset_r;
     float room_h = (float)h - view->inset_t - view->inset_b;
@@ -1452,7 +1464,7 @@ static inline float plat_sheen(const PlatFrame *f, float tx, float ty) {
 }
 
 static void plat_shade_top(const PlatFrame *f, const DwPlatterTile *t, uint32_t k, float x, float y,
-                           float u, float r, float pw, float out[3]) {
+                           float u, float r, float pw, bool from_below, float out[3]) {
     const DwPlatterScene *s = f->scene;
     float safe_pw = (pw > 1e-6f) ? pw : 1e-6f;
     float safe_r = (r > 1e-6f) ? r : 1e-6f;
@@ -1495,10 +1507,12 @@ static void plat_shade_top(const PlatFrame *f, const DwPlatterTile *t, uint32_t 
     ndl = (ndl > 0.0f) ? ndl : 0.0f;
     ndf = (ndf > 0.0f) ? ndf : 0.0f;
     ndh = (ndh > 0.0f) ? ndh : 0.0f;
-    float diffuse = 0.96f * ndl * key;
-    float ambient = (0.24f + 0.10f * ndf) * sky;
+    float diffuse = (from_below ? 0.60f : 0.96f) * ndl * key;
+    float ambient = ((from_below ? 0.30f : 0.24f) + (from_below ? 0.16f : 0.10f) * ndf) * sky;
     float gloss = plat_pow16(ndh);
-    float spec = (0.055f * gloss * gloss * gloss + 0.085f * plat_sheen(f, -ry, rx)) * (0.15f + 0.85f * key);
+    float spec = (from_below ? 0.45f : 1.0f) *
+                 (0.055f * gloss * gloss * gloss + 0.085f * plat_sheen(f, -ry, rx)) *
+                 (0.15f + 0.85f * key);
 
     /* Seams: a hairline between files, a wider dark channel between folders */
     float seam = 1.0f;
@@ -1598,9 +1612,9 @@ static void plat_shade_steel(const PlatFrame *f, float nx, float ny, float nz, f
  * Pixel size along the radius. Tilting the stack squeezes its front and back, and
  * without this a rim would be drawn much thinner there than at the sides.
  */
-static inline float plat_radial_px(const PlatFrame *f, float x, float y, float radius, float pw) {
+static inline float plat_radial_px(float ray_sin, float x, float y, float radius, float pw) {
     float nx = x / radius;
-    float ny = y / radius * f->p.sin_e;
+    float ny = y / radius * ray_sin;
     return pw / fmaxf(sqrtf(nx * nx + ny * ny), 0.12f);
 }
 
@@ -1613,7 +1627,7 @@ static float plat_rim_light(float radius, float pr) {
     return fmaxf(fmaxf(line, glow), inner);
 }
 
-/* Trace one view ray through the stack, front to back. */
+/* Trace one view ray through the stack, front to back (both downward and upward rays). */
 static void plat_trace(const PlatFrame *f, float px, float py, float out[3], uint32_t *pick) {
     const DwPlatterScene *s = f->scene;
     const DwPlatterView *view = f->view;
@@ -1628,50 +1642,108 @@ static void plat_trace(const PlatFrame *f, float px, float py, float out[3], uin
     float trans = 1.0f;
     *pick = UINT32_MAX;
 
-    bool down = dz < -1e-3f;
-    float inv_dz = down ? 1.0f / dz : 0.0f;
+    const bool going_down = dz < -1e-5f;
+    const bool going_up = dz > 1e-5f;
+    const float inv_dz = (going_down || going_up) ? (1.0f / dz) : 0.0f;
+    const float ray_a = sx * sx + dy * dy;
+    const float ray_b = f->p.eye_y * dy;
+    const float ray_len = sqrtf(ray_a + dz * dz);
+    const float ray_sin = (ray_len > 1e-6f) ? (fabsf(dz) / ray_len) : f->p.sin_e;
 
-    /* Spindle: a thin steel shaft that the platters sit on */
-    float shaft_t = 1e9f;
-    bool shaft_cap = false;
-    if (down) {
-        float tc = (f->cap_z - f->p.eye_z) * inv_dz;
-        float cx = sx * tc;
-        float cy = f->p.eye_y + dy * tc;
-        if (tc > 0.0f && cx * cx + cy * cy < PLAT_SHAFT_R * PLAT_SHAFT_R) {
-            shaft_t = tc;
-            shaft_cap = true;
-        } else {
-            float a = sx * sx + dy * dy;
-            float b = f->p.eye_y * dy;
-            float disc = b * b - a * (f->p.eye_y * f->p.eye_y - PLAT_SHAFT_R * PLAT_SHAFT_R);
-            if (disc > 0.0f && a > 1e-9f) {
-                float t = (-b - sqrtf(disc)) / a;
-                float z = f->p.eye_z + dz * t;
-                if (t > 0.0f && z < f->cap_z && z > f->floor_z) {
-                    shaft_t = t;
-                }
+    /* Outer disc cylinder intersection (r = 1.0), used to bound grazing/horizontal slab walks. */
+    bool hits_outer_cyl = false;
+    float outer_t0 = 1e9f;
+    float outer_t1 = -1e9f;
+    if (ray_a > 1e-9f) {
+        float disc_d = ray_b * ray_b - ray_a * (f->p.eye_y * f->p.eye_y - 1.0f);
+        if (disc_d > 0.0f) {
+            float root = sqrtf(disc_d);
+            outer_t0 = (-ray_b - root) / ray_a;
+            outer_t1 = (-ray_b + root) / ray_a;
+            hits_outer_cyl = (outer_t1 > 1e-4f);
+            if (outer_t0 < 1e-4f) {
+                outer_t0 = 1e-4f;
             }
         }
     }
 
-    for (uint32_t k = 0u; down && k < DW_PLATTER_COUNT; ++k) {
-        float t = (f->p.z_top[k] - f->p.eye_z) * inv_dz;
-        if (t <= 1e-4f) {
+    /* Spindle: a thin steel shaft that runs through all platters up to cap_z (works for all dz). */
+    float shaft_t = 1e9f;
+    bool shaft_cap = false;
+    if (going_down) {
+        float tc = (f->cap_z - f->p.eye_z) * inv_dz;
+        float cx = sx * tc;
+        float cy = f->p.eye_y + dy * tc;
+        if (tc > 1e-4f && cx * cx + cy * cy < PLAT_SHAFT_R * PLAT_SHAFT_R) {
+            shaft_t = tc;
+            shaft_cap = true;
+        }
+    }
+    if (!shaft_cap && ray_a > 1e-9f) {
+        float disc = ray_b * ray_b - ray_a * (f->p.eye_y * f->p.eye_y - PLAT_SHAFT_R * PLAT_SHAFT_R);
+        if (disc > 0.0f) {
+            float t = (-ray_b - sqrtf(disc)) / ray_a;
+            float z = f->p.eye_z + dz * t;
+            if (t > 1e-4f && z < f->cap_z && z > f->floor_z) {
+                shaft_t = t;
+            }
+        }
+    }
+
+    for (uint32_t step_idx = 0u; step_idx < DW_PLATTER_COUNT; ++step_idx) {
+        /* Traverse platters strictly front-to-back along increasing ray parameter t. */
+        uint32_t k = going_up ? (DW_PLATTER_COUNT - 1u - step_idx) : step_idx;
+
+        float t_enter = 0.0f;
+        float t_exit = 0.0f;
+        bool has_plane_hit = false;
+        if (going_down) {
+            t_enter = (f->p.z_top[k] - f->p.eye_z) * inv_dz;
+            t_exit = (f->p.z_bot[k] - f->p.eye_z) * inv_dz;
+            if (t_exit <= 1e-4f) {
+                continue;
+            }
+            if (t_enter > shaft_t) {
+                break;
+            }
+            has_plane_hit = (t_enter > 1e-4f);
+        } else if (going_up) {
+            t_enter = (f->p.z_bot[k] - f->p.eye_z) * inv_dz;
+            t_exit = (f->p.z_top[k] - f->p.eye_z) * inv_dz;
+            if (t_exit <= 1e-4f) {
+                continue;
+            }
+            if (t_enter > shaft_t) {
+                break;
+            }
+            has_plane_hit = (t_enter > 1e-4f);
+        } else {
+            /* Nearly horizontal ray: only intersects platters whose slab contains eye_z. */
+            if (f->p.eye_z < f->p.z_bot[k] || f->p.eye_z > f->p.z_top[k] || !hits_outer_cyl) {
+                continue;
+            }
+            t_enter = outer_t0;
+            t_exit = outer_t1;
+            if (t_enter > shaft_t) {
+                continue;
+            }
+        }
+        /* When the eye lies inside this platter's vertical slab, skip rays that leave the slab before r = 1. */
+        bool hits_rim_cyl = hits_outer_cyl && outer_t0 < shaft_t && outer_t0 >= t_enter && outer_t0 <= t_exit;
+        if (!has_plane_hit && !hits_rim_cyl) {
             continue;
         }
-        if (t > shaft_t) {
-            break;
-        }
-        float x = sx * t;
-        float y = f->p.eye_y + dy * t;
+
+        float t_ref = has_plane_hit ? t_enter : outer_t0;
+        float x = sx * t_ref;
+        float y = f->p.eye_y + dy * t_ref;
         float r2 = x * x + y * y;
         float mx = x * ca + y * sa; /* The same point on the unturned map */
         float my = y * ca - x * sa;
-        float pw = fmaxf(t * f->inv_focal, 1e-5f);
+        float pw = fmaxf(t_ref * f->inv_focal, 1e-5f);
         float vis = view->visible[k];
         float col[3];
-        bool on_disk = r2 >= hub2 && r2 <= 1.0f;
+        bool on_disk = has_plane_hit && r2 >= hub2 && r2 <= 1.0f;
         float u = 0.0f;
         float r = 0.0f;
         uint32_t under = on_disk ? plat_map_exact(s, mx, my, &u, &r) : UINT32_MAX;
@@ -1679,7 +1751,7 @@ static void plat_trace(const PlatFrame *f, float px, float py, float out[3], uin
         uint32_t hit_id = under;
 
         if (hit) {
-            plat_shade_top(f, &s->tiles[under & PLAT_ID_MASK], k, x, y, u, r, pw, col);
+            plat_shade_top(f, &s->tiles[under & PLAT_ID_MASK], k, x, y, u, r, pw, going_up, col);
             if (view->focus_amount > 0.0f) {
                 bool in = plat_rect_has(&view->focus, u, r);
                 if (!in) {
@@ -1692,33 +1764,41 @@ static void plat_trace(const PlatFrame *f, float px, float py, float out[3], uin
                     }
                 }
             }
-        } else if (vis > 0.01f) {
-            /* The ray passed the top face. Walk through the slab to find a side wall. */
-            float dt = -PLAT_THICKNESS * inv_dz;
-            float ex = sx * dt;
-            float ey = dy * dt;
-            float len = sqrtf(ex * ex + ey * ey);
-            if (r2 < (1.0f + len) * (1.0f + len) && r2 > (DW_PLATTER_HUB_R - len) * (DW_PLATTER_HUB_R - len) * 0.9f) {
+        } else if (vis > 0.01f && hits_outer_cyl) {
+            /* The ray passed the entry face (or entered edge-on). Walk the slab clipped to r <= 1. */
+            float w0 = fmaxf(fmaxf(t_enter, 1e-4f), outer_t0);
+            float w1 = fminf(fminf(t_exit, shaft_t), outer_t1);
+            if (w1 > w0) {
+                float sx0 = sx * w0;
+                float sy0 = f->p.eye_y + dy * w0;
+                float dt = w1 - w0;
+                float ex = sx * dt;
+                float ey = dy * dt;
+                float len = sqrtf(ex * ex + ey * ey);
+                float wmx = sx0 * ca + sy0 * sa;
+                float wmy = sy0 * ca - sx0 * sa;
                 float mex = ex * ca + ey * sa;
                 float mey = ey * ca - ex * sa;
-                uint32_t steps = (uint32_t)plat_clamp(len / (1.6f * pw), 1.0f, 14.0f) + 1u;
+                float wpw = fmaxf(w0 * f->inv_focal, 1e-5f);
+                uint32_t steps = (uint32_t)plat_clamp(len / (1.6f * wpw), 1.0f, 16.0f) + 1u;
                 float ds = 1.0f / (float)steps;
-                for (uint32_t i = 1u; i <= steps; ++i) {
+                for (uint32_t i = 0u; i <= steps; ++i) {
                     float q = (float)i * ds;
-                    uint32_t v = plat_map_at(s, mx + mex * q, my + mey * q);
+                    uint32_t v = plat_map_at(s, wmx + mex * q, wmy + mey * q);
                     if (v == UINT32_MAX || (v >> PLAT_ID_BITS) != k) {
                         continue;
                     }
-                    float lo = q - ds;
+                    float lo = (i == 0u) ? 0.0f : (q - ds);
                     float hi = q;
                     float hu = 0.0f;
                     float hr = 0.0f;
                     uint32_t found = UINT32_MAX;
-                    for (int b = 0; b < 5; ++b) {
+                    int refine = (i == 0u) ? 1 : 5;
+                    for (int b = 0; b < refine; ++b) {
                         float mid = (b == 0) ? hi : (lo + hi) * 0.5f;
                         float tu = 0.0f;
                         float tr = 0.0f;
-                        uint32_t w = plat_map_exact(s, mx + mex * mid, my + mey * mid, &tu, &tr);
+                        uint32_t w = plat_map_exact(s, wmx + mex * mid, wmy + mey * mid, &tu, &tr);
                         if (w != UINT32_MAX && (w >> PLAT_ID_BITS) == k) {
                             hi = mid;
                             hu = tu;
@@ -1731,7 +1811,10 @@ static void plat_trace(const PlatFrame *f, float px, float py, float out[3], uin
                     if (found == UINT32_MAX) {
                         continue;
                     }
-                    plat_shade_wall(f, &s->tiles[found & PLAT_ID_MASK], k, x + ex * hi, y + ey * hi, hu, hr, hi, col);
+                    float z_hit = f->p.eye_z + dz * (w0 + dt * hi);
+                    float wall_depth = plat_clamp((f->p.z_top[k] - z_hit) / PLAT_THICKNESS, 0.0f, 1.0f);
+                    plat_shade_wall(f, &s->tiles[found & PLAT_ID_MASK], k, sx0 + ex * hi, sy0 + ey * hi,
+                                    hu, hr, wall_depth, col);
                     if (view->focus_amount > 0.0f && !plat_rect_has(&view->focus, hu, hr)) {
                         plat_recede(col, view->focus_amount);
                     }
@@ -1742,7 +1825,8 @@ static void plat_trace(const PlatFrame *f, float px, float py, float out[3], uin
             }
         }
 
-        if (!hit && r2 < hub2 && r2 > (DW_PLATTER_HUB_R - PLAT_CLAMP_R) * (DW_PLATTER_HUB_R - PLAT_CLAMP_R)) {
+        if (!hit && has_plane_hit && r2 < hub2 &&
+            r2 > (DW_PLATTER_HUB_R - PLAT_CLAMP_R) * (DW_PLATTER_HUB_R - PLAT_CLAMP_R)) {
             float key, sky;
             plat_light_at(s, k, x, y, &key, &sky);
             float inv_r = 1.0f / sqrtf(r2);
@@ -1757,15 +1841,43 @@ static void plat_trace(const PlatFrame *f, float px, float py, float out[3], uin
                 break;
             }
         }
-        if (!hit && (r2 > 1.33f || r2 < hub2 * 0.90f)) {
+        if (!hit && (!has_plane_hit || r2 > 1.33f || r2 < hub2 * 0.90f)) {
+            /* Edge-on ray hitting the finite cylindrical outer rim of a platter slab (z in [z_bot, z_top]). */
+            if (!hit && !has_plane_hit && hits_rim_cyl) {
+                float act_h = view->active[k] * f->glass;
+                float ex = sx * outer_t0;
+                float ey = f->p.eye_y + dy * outer_t0;
+                float er = sqrtf(ex * ex + ey * ey);
+                if (er > 1e-4f) {
+                    float key, sky;
+                    plat_light_at(s, k, ex, ey, &key, &sky);
+                    if (act_h > 0.004f) {
+                        plat_shade_steel(f, ex / er, ey / er, 0.0f, 0.5f + 0.5f * key, sky, col);
+                        float edge = 0.92f * act_h;
+                        for (int c = 0; c < 3; ++c) {
+                            acc[c] += trans * edge * (col[c] + 0.045f);
+                        }
+                        trans *= 1.0f - edge;
+                    } else if (f->glass > 0.004f) {
+                        float a = 0.30f * (0.30f + 0.70f * vis) * f->glass;
+                        for (int c = 0; c < 3; ++c) {
+                            acc[c] += trans * a * 0.62f * k_sky_rgb[c];
+                        }
+                        trans *= plat_clamp(1.0f - a, 0.0f, 1.0f);
+                    }
+                }
+                if (trans < 0.01f) {
+                    break;
+                }
+            }
             continue; /* Past the glow of the rim, or inside the open middle */
         }
         float act = view->active[k] * f->glass;
         float radius = sqrtf(r2);
         /* The rim only reaches a few pixels, so the wide middle of the disc skips it */
-        bool near_rim = r2 > 0.86f || r2 < hub2 * 1.45f;
+        bool near_rim = has_plane_hit && (r2 > 0.86f || r2 < hub2 * 1.45f);
         if (act > 0.004f && near_rim) {
-            float rim = plat_rim_light(radius, plat_radial_px(f, x, y, radius, pw)) * act;
+            float rim = plat_rim_light(radius, plat_radial_px(ray_sin, x, y, radius, pw)) * act;
             for (int c = 0; c < 3; ++c) {
                 acc[c] += trans * rim * 0.86f * k_sky_rgb[c];
             }
@@ -1805,7 +1917,7 @@ static void plat_trace(const PlatFrame *f, float px, float py, float out[3], uin
             trans *= 1.0f - solid;
         } else if (act > 0.004f && radius >= 1.0f && radius < 1.08f) {
             /* Front edge of the same disc, as thick as its tiles */
-            float dt = -PLAT_THICKNESS * inv_dz;
+            float dt = fminf(fabsf(PLAT_THICKNESS * inv_dz), 0.5f);
             float bx = x + sx * dt;
             float by = y + dy * dt;
             if (bx * bx + by * by < 1.0f) {
@@ -1833,7 +1945,7 @@ static void plat_trace(const PlatFrame *f, float px, float py, float out[3], uin
             float body = on_disk ? (0.0095f + 0.030f * sheen * key) * vis : 0.0f;
             float rim = 0.0f;
             if (r2 > 0.86f) {
-                float pr = plat_radial_px(f, x, y, radius, pw);
+                float pr = plat_radial_px(ray_sin, x, y, radius, pw);
                 rim = 1.0f - plat_smooth(0.5f * pr, 1.5f * pr, fabsf(radius - 0.9985f));
             }
             float line = 0.0f;
@@ -1888,8 +2000,8 @@ static void plat_trace(const PlatFrame *f, float px, float py, float out[3], uin
                 plat_shade_steel(f, x / PLAT_SHAFT_R, y / PLAT_SHAFT_R, 0.0f, shade, shade, col);
             }
         } else {
-            float t = down ? (f->floor_z - f->p.eye_z) * inv_dz : 0.0f;
-            plat_shade_backdrop(f, px, py, sx * t, f->p.eye_y + dy * t, down, col);
+            float t = going_down ? (f->floor_z - f->p.eye_z) * inv_dz : 0.0f;
+            plat_shade_backdrop(f, px, py, sx * t, f->p.eye_y + dy * t, going_down, col);
         }
         for (int c = 0; c < 3; ++c) {
             acc[c] += trans * col[c];
@@ -1998,7 +2110,7 @@ DwError dw_platters_render(DwPlatterScene *scene,
     scene->proj = f.p;
     f.inv_focal = 1.0f / f.p.focal;
     f.floor_z = plat_floor_z(&f.p, safe_view.cam.gap);
-    f.cap_z = f.p.z_top[0] + fminf(0.012f + safe_view.cam.gap * 0.20f, 0.07f);
+    f.cap_z = plat_cap_z(&f.p, safe_view.cam.gap);
     f.glass = plat_smooth(0.0f, 0.10f, safe_view.cam.gap);
     plat_unpack_lin(safe_view.backdrop_rgba, f.backdrop);
     float hx = k_key[0];
@@ -2075,13 +2187,17 @@ static bool plat_pixel_ray(const DwPlatterScene *scene, int px, int py, float *s
     *sx = ((float)px + 0.5f - p->cx) * inv_focal;
     *dy = p->cos_e + sy * p->sin_e;
     *dz = -p->sin_e + sy * p->cos_e;
-    return *dz < -1e-3f && isfinite(*sx) && isfinite(*dy) && isfinite(*dz);
+    return isfinite(*sx) && isfinite(*dy) && isfinite(*dz);
 }
 
-/* Where that ray meets the top of platter k. False when it misses the disc or meets its open middle. */
+/* Where that ray meets the entry face of platter k. False when it misses the disc or meets its open middle. */
 static bool plat_ray_plate(const DwPlatterScene *scene, uint32_t k, float sx, float dy, float dz, float *x, float *y) {
+    if (fabsf(dz) <= 1e-5f) {
+        return false;
+    }
     const DwPlatterProjection *p = &scene->proj;
-    float t = isfinite(p->z_top[k]) ? (p->z_top[k] - p->eye_z) / dz : 0.0f;
+    float z = (dz < 0.0f) ? p->z_top[k] : p->z_bot[k];
+    float t = isfinite(z) ? (z - p->eye_z) / dz : 0.0f;
     if (!(t > 1e-4f)) {
         return false;
     }
@@ -2096,7 +2212,9 @@ int32_t dw_platters_pick_plate(const DwPlatterScene *scene, int px, int py) {
     if (!plat_pixel_ray(scene, px, py, &sx, &dy, &dz)) {
         return -1;
     }
-    for (uint32_t k = 0u; k < DW_PLATTER_COUNT; ++k) {
+    bool going_up = dz > 1e-5f;
+    for (uint32_t step = 0u; step < DW_PLATTER_COUNT; ++step) {
+        uint32_t k = going_up ? (DW_PLATTER_COUNT - 1u - step) : step;
         if (plat_ray_plate(scene, k, sx, dy, dz, &x, &y)) {
             return (int32_t)k;
         }
@@ -2120,7 +2238,9 @@ uint32_t dw_platters_probe(const DwPlatterScene *scene, int px, int py, int32_t 
     }
     const float ca = scene->proj.cos_a;
     const float sa = scene->proj.sin_a;
-    for (uint32_t k = 0u; k < DW_PLATTER_COUNT; ++k) {
+    bool going_up = dz > 1e-5f;
+    for (uint32_t step = 0u; step < DW_PLATTER_COUNT; ++step) {
+        uint32_t k = going_up ? (DW_PLATTER_COUNT - 1u - step) : step;
         if ((only >= 0 && k != (uint32_t)only) || !plat_ray_plate(scene, k, sx, dy, dz, &x, &y)) {
             continue;
         }

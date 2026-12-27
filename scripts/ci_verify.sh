@@ -196,17 +196,66 @@ fi
 echo "Invalid snapshot DB nonzero exit OK"
 
 if [[ "${CHECK_GUI}" == "1" ]]; then
-    echo "==> 6. Headless GUI screenshot capture (Treemap, Rings, Layers)"
+    echo "==> 6. Headless GUI screenshot capture (Treemap, Rings, Layers, Low-Pitch Layers)"
     for view in treemap rings layers; do
         SHOT="${TMP_ROOT}/${view}.png"
-        SDL_VIDEODRIVER=dummy "${BIN}" --view "${view}" --screenshot "${SHOT}" --no-snapshot "${SCAN_DIR}" \
-            || "${BIN}" --view "${view}" --screenshot "${SHOT}" --no-snapshot "${SCAN_DIR}"
+        SDL_VIDEODRIVER=dummy "${BIN}" --view "${view}" --screenshot "${SHOT}" --no-snapshot --no-cache "${SCAN_DIR}" \
+            || "${BIN}" --view "${view}" --screenshot "${SHOT}" --no-snapshot --no-cache "${SCAN_DIR}"
         if [[ ! -s "${SHOT}" ]]; then
             echo "Error: screenshot missing or empty for view=${view}" >&2
             exit 1
         fi
     done
-    echo "Headless GUI screenshot checks OK"
+    PERP_BMP="${TMP_ROOT}/layers_perp.bmp"
+    LOW_BMP="${TMP_ROOT}/layers_low.bmp"
+    SDL_VIDEODRIVER=dummy DISKWHERE_SCREENSHOT_CAMERA="-30,0.0,0.70,1.0" "${BIN}" --view layers --screenshot "${PERP_BMP}" --no-snapshot --no-cache "${SCAN_DIR}" \
+        || DISKWHERE_SCREENSHOT_CAMERA="-30,0.0,0.70,1.0" "${BIN}" --view layers --screenshot "${PERP_BMP}" --no-snapshot --no-cache "${SCAN_DIR}"
+    SDL_VIDEODRIVER=dummy DISKWHERE_SCREENSHOT_CAMERA="-30,8.5,0.70,1.0" "${BIN}" --view layers --screenshot "${LOW_BMP}" --no-snapshot --no-cache "${SCAN_DIR}" \
+        || DISKWHERE_SCREENSHOT_CAMERA="-30,8.5,0.70,1.0" "${BIN}" --view layers --screenshot "${LOW_BMP}" --no-snapshot --no-cache "${SCAN_DIR}"
+    "${PY}" - "${PERP_BMP}" "${LOW_BMP}" <<'PY'
+import struct, sys
+
+def load_bmp(path):
+    raw = open(path, "rb").read()
+    assert raw[:2] == b"BM" and len(raw) >= 54, f"Not a BMP: {path}"
+    pix_off = struct.unpack_from("<I", raw, 10)[0]
+    w, h_signed = struct.unpack_from("<ii", raw, 18)
+    bpp = struct.unpack_from("<H", raw, 28)[0]
+    assert bpp in (24, 32), f"Unexpected bpp={bpp}"
+    h = abs(h_signed)
+    top_down = h_signed < 0
+    step = bpp // 8
+    stride = ((w * step) + 3) & ~3
+    return raw, pix_off, w, h, top_down, step, stride
+
+def pixel_rgb(bmp, x, y):
+    raw, pix_off, w, h, top_down, step, stride = bmp
+    row = y if top_down else (h - 1 - y)
+    off = pix_off + row * stride + x * step
+    b, g, r = raw[off], raw[off + 1], raw[off + 2]
+    return r, g, b
+
+for label, path in [("0deg", sys.argv[1]), ("8.5deg", sys.argv[2])]:
+    bmp = load_bmp(path)
+    _, _, w, h, _, _, _ = bmp
+    # Upper 3D platter region (Under 24 Hours + upper central spindle): must be rendered, not truncated.
+    bright = 0
+    for y in range(int(h * 0.12), int(h * 0.24), 2):
+        for x in range(int(w * 0.52), int(w * 0.84), 2):
+            r, g, b = pixel_rgb(bmp, x, y)
+            if max(r, g, b) > 75:
+                bright += 1
+    assert bright >= 120, f"{label}: top platter / upper spindle appears missing (bright={bright})"
+    # Inter-platter dark studio gap off-spindle must remain dark (no infinite-cylinder gray wash).
+    gap_luma = []
+    for y in range(int(h * 0.24), int(h * 0.30), 2):
+        for x in range(int(w * 0.54), int(w * 0.62), 2):
+            r, g, b = pixel_rgb(bmp, x, y)
+            gap_luma.append((r + g + b) / 3.0)
+    mean_gap = sum(gap_luma) / max(len(gap_luma), 1)
+    assert mean_gap < 42.0, f"{label}: unexpected gray wash in inter-platter gap (mean_luma={mean_gap:.1f})"
+print("Headless GUI screenshot and low-pitch Layers checks OK")
+PY
 fi
 
 if [[ "$(uname -s)" == "Darwin" ]]; then

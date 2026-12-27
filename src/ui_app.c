@@ -7385,8 +7385,10 @@ static void ui_platters_trace(DwUiApp *app) {
 static void ui_platters_to_screen(const DwUiApp *app, float u, float r, uint32_t platter, float *x, float *y) {
     const DwPlattersUi *p = &app->plat;
     DwRect in = app->reg.treemap_inner;
+    const DwPlatterProjection *pr = &p->scene.proj;
+    float z = (pr->z_bot[platter] > pr->eye_z) ? pr->z_bot[platter] : pr->z_top[platter];
     float fx, fy;
-    dw_platters_project(&p->scene.proj, u, r, p->scene.proj.z_top[platter], &fx, &fy);
+    dw_platters_project(pr, u, r, z, &fx, &fy);
     *x = in.x + fx * in.w / (float)p->scene.frame_w;
     *y = in.y + fy * in.h / (float)p->scene.frame_h;
 }
@@ -7464,13 +7466,17 @@ static void ui_platters_track_pointer(DwUiApp *app) {
     }
 }
 
-/* Outline piece on one platter. Parts behind a higher platter are drawn much fainter. */
+/* Outline piece on one platter. Parts behind a closer platter are drawn much fainter. */
 static void ui_platters_edge(DwUiApp *app, float x0, float y0, float x1, float y1, uint32_t platter,
                              float width, SDL_FColor col) {
     uint32_t top = DW_PLATTER_COUNT;
     if (ui_platters_tile_at(app, (x0 + x1) * 0.5f, (y0 + y1) * 0.5f, &top) != DW_PLATTER_TILE_NONE &&
-        top < platter) {
-        col.a *= 0.14f;
+        top != platter) {
+        const DwPlatterProjection *pr = &app->plat.scene.proj;
+        bool occluded = (pr->z_top[platter] <= pr->eye_z) ? (top < platter) : (top > platter);
+        if (occluded) {
+            col.a *= 0.14f;
+        }
     }
     ui_draw_stroke(app, x0, y0, x1, y1, width, col);
 }
@@ -10796,7 +10802,7 @@ static void ui_platters_drag(DwUiApp *app, float mx, float my) {
     /* The front of the platter follows the pointer */
     float turn = dx / fmaxf(p->layout_radius * p->cam.zoom, 60.0f);
     p->cam.azimuth += turn;
-    p->cam.elevation = dw_clampf(p->cam.elevation + dy * 0.0055f, 0.10f, DW_PI_F * 0.5f);
+    p->cam.elevation = dw_clampf(p->cam.elevation + dy * 0.0055f, 0.0f, DW_PI_F * 0.5f);
     if (p->cam.gap <= p->stack_gap + 0.001f) {
         /* Tilting away from straight above separates the platters */
         float t = dw_clampf((DW_PI_F * 0.5f - p->cam.elevation) / 0.85f, 0.0f, 1.0f);
@@ -11733,7 +11739,7 @@ static int ui_run_screenshot_mode(DwUiApp *app, const DwUiConfig *cfg) {
     float cam[4];
     if (env != NULL && sscanf(env, "%f,%f,%f,%f", &cam[0], &cam[1], &cam[2], &cam[3]) == 4) {
         DwPlatterCamera c = ui_platters_preset(&app->plat, 1, cam[0] * DW_PI_F / 180.0f);
-        c.elevation = dw_clampf(cam[1], 6.0f, 90.0f) * DW_PI_F / 180.0f;
+        c.elevation = dw_clampf(cam[1], 0.0f, 90.0f) * DW_PI_F / 180.0f;
         c.gap = dw_clampf(cam[2], 0.0f, 1.0f);
         c.zoom = dw_clampf(cam[3], 1.0f, 9.0f);
         app->plat.opened = true;
