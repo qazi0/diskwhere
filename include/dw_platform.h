@@ -122,6 +122,14 @@ DwError dw_platform_canonical_path(const char *path, char *out, size_t cap);
 
 /* Hardware and clock utilities. */
 uint32_t dw_platform_cpu_count(void);
+
+/*
+ * Call fn(ctx, i, worker) once for every i below count from up to 16 threads and wait for
+ * all of them. worker is below DW_PARALLEL_MAX and unique among the running calls. Runs on
+ * the calling thread alone when count is small or threads are unavailable.
+ */
+#define DW_PARALLEL_MAX 16u
+void dw_platform_parallel_for(uint32_t count, void (*fn)(void *ctx, uint32_t i, uint32_t worker), void *ctx);
 double dw_platform_monotonic_seconds(void);
 
 /*

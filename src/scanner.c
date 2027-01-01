@@ -1233,8 +1233,8 @@ DwError dw_scan_sync(const char *root_path,
  * Rollup: Subtree Totals, Dominant File Kinds, And Child Order
  * ============================================================================
  *
- * A post-order walk with one frame per open folder. Working memory depends on the
- * depth of the tree and its largest folder, never on the number of nodes.
+ * A post-order walk with one frame per open folder. Large trees are split into folders
+ * on one level, which threads finish independently before the levels above are summed.
  */
 
 typedef struct DwRollupFrame {
@@ -1433,6 +1433,185 @@ static DwError dw_rollup_close(DwTree *tree, const DwRollupFrame *f, DwSortChild
     return dw_rollup_sort(tree, d, f->child_count, buf, cap);
 }
 
+/* A folder finished ahead of its parents, see dw_tree_rollup(). */
+#define DW_ROLLUP_READY 1u
+#define DW_ROLLUP_PARALLEL_MIN 200000u
+#define DW_ROLLUP_NODES_PER_TASK 1024u
+
+typedef struct DwRollupScratch {
+    DwRollupFrame *stack;
+    size_t stack_cap;
+    DwSortChild *sort_buf;
+    size_t sort_cap;
+} DwRollupScratch;
+
+typedef struct DwRollupTask {
+    DwNodeId dir;
+    uint8_t outer_bundle;
+} DwRollupTask;
+
+typedef struct DwRollupJob {
+    DwTree *tree;
+    const DwRollupTask *tasks;
+    DwRollupFrame *done;
+    DwRollupScratch scratch[DW_PARALLEL_MAX];
+    DW_ATOMIC_U32 failed;
+} DwRollupJob;
+
+static void dw_rollup_scratch_free(DwRollupScratch *s) {
+    free(s->stack);
+    free(s->sort_buf);
+}
+
+static int dw_rollup_task_cmp(const void *a, const void *b) {
+    const DwNodeId x = ((const DwRollupTask *)a)->dir;
+    const DwNodeId y = ((const DwRollupTask *)b)->dir;
+    return (x < y) ? -1 : (x > y);
+}
+
+/*
+ * Roll up one subtree into *out. When done is given, folders marked DW_ROLLUP_READY are
+ * finished already and done[i] holds the totals of tasks[i], which are sorted by folder.
+ */
+static DwError dw_rollup_subtree(DwTree *tree, DwNodeId root, uint8_t outer_bundle,
+                                 const DwRollupTask *tasks, uint32_t task_count, const DwRollupFrame *done,
+                                 DwRollupScratch *s, DwRollupFrame *out) {
+    size_t depth = 0u;
+    if (s->stack == NULL) {
+        s->stack_cap = 64u;
+        s->stack = (DwRollupFrame *)malloc(s->stack_cap * sizeof(*s->stack));
+        if (s->stack == NULL) {
+            return DW_ERR_OOM;
+        }
+    }
+    dw_rollup_open(tree, &s->stack[depth++], root, outer_bundle);
+
+    while (depth > 0u) {
+        DwRollupFrame *top = &s->stack[depth - 1u];
+        const DwNodeId id = top->next;
+        if (id == DW_NODE_NONE) {
+            DwError err = dw_rollup_close(tree, top, &s->sort_buf, &s->sort_cap);
+            if (err != DW_OK) {
+                return err;
+            }
+            if (--depth > 0u && !dw_rollup_add_dir(&s->stack[depth - 1u], &s->stack[depth])) {
+                return DW_ERR_FULL;
+            }
+            continue;
+        }
+        top->next = dw_tree_next_sibling(tree, id);
+        top->child_count++;
+        if (dw_tree_is_deleted(tree, id)) {
+            continue; /* dw_tree_mark_deleted() already cleared its totals */
+        }
+        if (!dw_tree_is_dir(tree, id)) {
+            if (!dw_rollup_add_file(tree, top, id)) {
+                return DW_ERR_FULL;
+            }
+            continue;
+        }
+        if (done != NULL) {
+            DwDirStats *d = dw_rollup_dir(tree, id);
+            if (d->pad[0] == DW_ROLLUP_READY) {
+                d->pad[0] = 0u;
+                const DwRollupTask key = { id, 0u };
+                const DwRollupTask *at =
+                    (const DwRollupTask *)bsearch(&key, tasks, task_count, sizeof(*tasks), dw_rollup_task_cmp);
+                if (at == NULL || !dw_rollup_add_dir(top, &done[at - tasks])) {
+                    return DW_ERR_FULL;
+                }
+                continue;
+            }
+        }
+        if (depth == s->stack_cap) {
+            DwRollupFrame *grown = (DwRollupFrame *)realloc(s->stack, s->stack_cap * 2u * sizeof(*grown));
+            if (grown == NULL) {
+                return DW_ERR_OOM;
+            }
+            s->stack = grown;
+            s->stack_cap *= 2u;
+            top = &s->stack[depth - 1u];
+        }
+        dw_rollup_open(tree, &s->stack[depth], id, top->bundle_type);
+        depth++;
+    }
+    *out = s->stack[0];
+    return DW_OK;
+}
+
+static void dw_rollup_task_main(void *ctx, uint32_t i, uint32_t worker) {
+    DwRollupJob *job = (DwRollupJob *)ctx;
+    const DwRollupTask *t = &job->tasks[i];
+    DwError err = dw_rollup_subtree(job->tree, t->dir, t->outer_bundle, NULL, 0u, NULL,
+                                    &job->scratch[worker], &job->done[i]);
+    if (err != DW_OK) {
+        dw_atomic_store_u32(&job->failed, (uint32_t)err, DW_MO_RELAXED);
+        return;
+    }
+    dw_rollup_dir(job->tree, t->dir)->pad[0] = DW_ROLLUP_READY;
+}
+
+/*
+ * Walk down level by level until one level has enough folders to share between threads.
+ * Returns NULL when the tree is too small to gain anything.
+ */
+static DwRollupTask *dw_rollup_split(DwTree *tree, uint32_t *out_count) {
+    *out_count = 0u;
+    if (tree->count < DW_ROLLUP_PARALLEL_MIN || dw_platform_cpu_count() < 2u ||
+        !dw_tree_is_dir(tree, 0u) || dw_tree_is_deleted(tree, 0u)) {
+        return NULL;
+    }
+    uint32_t count = 1u;
+    DwRollupTask *level = (DwRollupTask *)malloc(sizeof(*level));
+    if (level == NULL) {
+        return NULL;
+    }
+    level[0].dir = 0u;
+    level[0].outer_bundle = (uint8_t)DW_FTYPE_OTHER;
+    const uint32_t enough = tree->count / DW_ROLLUP_NODES_PER_TASK;
+    for (uint32_t depth = 0u; depth < 8u && count > 0u && count < enough; depth++) {
+        uint32_t next_count = 0u;
+        uint32_t cap = count * 8u;
+        DwRollupTask *next = (DwRollupTask *)malloc((size_t)cap * sizeof(*next));
+        for (uint32_t i = 0u; i < count && next != NULL; i++) {
+            const char *name = dw_tree_node_name(tree, level[i].dir);
+            uint8_t own = (uint8_t)dw_infer_node_type(NULL, name, strlen(name), true);
+            uint8_t bundle = (own != (uint8_t)DW_FTYPE_OTHER) ? own : level[i].outer_bundle;
+            for (DwNodeId c = dw_tree_first_child(tree, level[i].dir); c != DW_NODE_NONE && next != NULL;
+                 c = dw_tree_next_sibling(tree, c)) {
+                if (!dw_tree_is_dir(tree, c) || dw_tree_is_deleted(tree, c)) {
+                    continue;
+                }
+                if (next_count == cap) {
+                    DwRollupTask *grown =
+                        (cap <= UINT32_MAX / 2u)
+                            ? (DwRollupTask *)realloc(next, (size_t)cap * 2u * sizeof(*grown))
+                            : NULL;
+                    if (grown == NULL) {
+                        free(next);
+                        next = NULL;
+                        break;
+                    }
+                    next = grown;
+                    cap *= 2u;
+                }
+                next[next_count].dir = c;
+                next[next_count].outer_bundle = bundle;
+                next_count++;
+            }
+        }
+        free(level);
+        level = next;
+        count = next_count;
+        if (level == NULL) {
+            return NULL;
+        }
+    }
+    qsort(level, count, sizeof(*level), dw_rollup_task_cmp);
+    *out_count = count;
+    return level;
+}
+
 DwError dw_tree_rollup(DwTree *tree) {
     if (tree == NULL) {
         return DW_ERR_INVALID_ARG;
@@ -1444,60 +1623,32 @@ DwError dw_tree_rollup(DwTree *tree) {
         tree->scan_epoch = (int64_t)time(NULL);
     }
 
-    DwError err = DW_OK;
-    DwSortChild *sort_buf = NULL;
-    size_t sort_cap = 0u;
-    size_t cap = 64u;
-    size_t depth = 0u;
-    DwRollupFrame *stack = (DwRollupFrame *)malloc(cap * sizeof(*stack));
-    if (stack == NULL) {
-        return DW_ERR_OOM;
-    }
-    if (dw_tree_is_dir(tree, 0u) && !dw_tree_is_deleted(tree, 0u)) {
-        dw_rollup_open(tree, &stack[depth++], 0u, (uint8_t)DW_FTYPE_OTHER);
+    DwRollupJob job;
+    memset(&job, 0, sizeof(job));
+    job.tree = tree;
+    uint32_t task_count = 0u;
+    DwRollupTask *tasks = dw_rollup_split(tree, &task_count);
+    if (task_count > 0u) {
+        job.done = (DwRollupFrame *)dw_platform_alloc_pages((size_t)task_count * sizeof(*job.done));
+        job.tasks = tasks;
+        if (job.done == NULL) {
+            task_count = 0u;
+        } else {
+            dw_platform_parallel_for(task_count, dw_rollup_task_main, &job);
+        }
     }
 
-    while (depth > 0u) {
-        DwRollupFrame *top = &stack[depth - 1u];
-        const DwNodeId id = top->next;
-        if (id == DW_NODE_NONE) {
-            err = dw_rollup_close(tree, top, &sort_buf, &sort_cap);
-            if (err != DW_OK) {
-                break;
-            }
-            if (--depth > 0u && !dw_rollup_add_dir(&stack[depth - 1u], &stack[depth])) {
-                err = DW_ERR_FULL;
-                break;
-            }
-            continue;
-        }
-        top->next = dw_tree_next_sibling(tree, id);
-        top->child_count++;
-        if (dw_tree_is_deleted(tree, id)) {
-            continue; /* dw_tree_mark_deleted() already cleared its totals */
-        }
-        if (!dw_tree_is_dir(tree, id)) {
-            if (!dw_rollup_add_file(tree, top, id)) {
-                err = DW_ERR_FULL;
-                break;
-            }
-            continue;
-        }
-        if (depth == cap) {
-            DwRollupFrame *grown = (DwRollupFrame *)realloc(stack, cap * 2u * sizeof(*grown));
-            if (grown == NULL) {
-                err = DW_ERR_OOM;
-                break;
-            }
-            stack = grown;
-            cap *= 2u;
-            top = &stack[depth - 1u];
-        }
-        dw_rollup_open(tree, &stack[depth], id, top->bundle_type);
-        depth++;
+    DwError err = (DwError)dw_atomic_load_u32(&job.failed, DW_MO_RELAXED);
+    if (err == DW_OK && dw_tree_is_dir(tree, 0u) && !dw_tree_is_deleted(tree, 0u)) {
+        DwRollupFrame root;
+        err = dw_rollup_subtree(tree, 0u, (uint8_t)DW_FTYPE_OTHER, tasks, task_count, job.done,
+                                &job.scratch[0], &root);
     }
-    free(sort_buf);
-    free(stack);
+    for (uint32_t i = 0u; i < DW_PARALLEL_MAX; i++) {
+        dw_rollup_scratch_free(&job.scratch[i]);
+    }
+    dw_platform_free_pages(job.done, (size_t)task_count * sizeof(*job.done));
+    free(tasks);
     if (err != DW_OK) {
         return err;
     }

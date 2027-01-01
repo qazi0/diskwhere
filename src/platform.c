@@ -36,6 +36,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <pwd.h>
 #include <spawn.h>
 #include <strings.h>
@@ -3554,6 +3555,55 @@ bool dw_platform_path_has_active_process(const char *dir_path) {
  * Hardware And Monotonic Clock Utilities
  * ============================================================================
  */
+
+#if !defined(_WIN32)
+typedef struct DwParallelJob {
+    void (*fn)(void *ctx, uint32_t i, uint32_t worker);
+    void *ctx;
+    uint32_t count;
+    _Atomic uint32_t next;
+    _Atomic uint32_t next_worker;
+} DwParallelJob;
+
+static void *dw_parallel_main(void *arg) {
+    DwParallelJob *job = (DwParallelJob *)arg;
+    const uint32_t worker = atomic_fetch_add_explicit(&job->next_worker, 1u, memory_order_relaxed);
+    for (;;) {
+        const uint32_t i = atomic_fetch_add_explicit(&job->next, 1u, memory_order_relaxed);
+        if (i >= job->count) {
+            return NULL;
+        }
+        job->fn(job->ctx, i, worker);
+    }
+}
+#endif
+
+void dw_platform_parallel_for(uint32_t count, void (*fn)(void *ctx, uint32_t i, uint32_t worker), void *ctx) {
+#if !defined(_WIN32)
+    DwParallelJob job;
+    job.fn = fn;
+    job.ctx = ctx;
+    job.count = count;
+    atomic_init(&job.next, 0u);
+    atomic_init(&job.next_worker, 0u);
+    uint32_t want = dw_platform_cpu_count();
+    want = (want > DW_PARALLEL_MAX) ? DW_PARALLEL_MAX : want;
+    want = (want > count) ? count : want;
+    pthread_t helpers[DW_PARALLEL_MAX];
+    uint32_t started = 0u;
+    while (started + 1u < want && pthread_create(&helpers[started], NULL, dw_parallel_main, &job) == 0) {
+        started++;
+    }
+    (void)dw_parallel_main(&job);
+    for (uint32_t i = 0u; i < started; i++) {
+        (void)pthread_join(helpers[i], NULL);
+    }
+#else
+    for (uint32_t i = 0u; i < count; i++) {
+        fn(ctx, i, 0u);
+    }
+#endif
+}
 
 uint32_t dw_platform_cpu_count(void) {
 #if defined(__APPLE__)
