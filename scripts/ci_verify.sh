@@ -666,7 +666,7 @@ PY
     if otool -L "${BIN}" | grep -q 'libclang_rt'; then
         echo "==> 8. macOS fault injection skipped (sanitizer build)"
     else
-        echo "==> 8. macOS fault injection: interrupted opens, vanished folders, read errors"
+        echo "==> 8. macOS fault injection: interrupted and stalled opens, vanished folders, read errors"
         "${PY}" "$(dirname "$0")/ci_faults.py" "${BIN}"
     fi
 fi

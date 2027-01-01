@@ -69,8 +69,7 @@ def main():
         check(work, lib, "file", "changing", True)
         check(work, lib, "link", "changing", True)
         check(work, lib, "io", "changing", False)
-        if "--stall" in sys.argv:
-            check(work, lib, "stall", "changing", True, within=2.5)
+        check(work, lib, "stall", "changing", True, within=2.5)
 
 
 if __name__ == "__main__":

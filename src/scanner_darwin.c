@@ -12,6 +12,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,8 +154,151 @@ typedef struct DwScannerWorkerScratch {
     /* The last directory with files held mostly full clones that were already counted. */
     bool clone_heavy;
 
+    struct DwOpenWatch *watch; /* NULL when opens cannot be watched */
+
     DwExtCache ext_cache;
 } DwScannerWorkerScratch;
+
+/* ============================================================================
+ * Stalled Open Watchdog
+ * ============================================================================
+ *
+ * The first open of a folder that belongs to another app waits for sandboxd. The
+ * kernel sometimes misses its reply (macOS 26: a few times per 10,000 folders), and
+ * then open() sleeps for 5 s and fails with EINTR although access was granted. A
+ * signal ends that sleep early and the retry succeeds at once. Every retry of one
+ * open waits twice as long, so a genuinely slow open still completes.
+ */
+
+#define DW_OPEN_WATCH_MAX 64u
+#define DW_OPEN_PATIENCE_NS 40000000ULL
+#define DW_OPEN_MAX_TRIES 8u
+
+typedef struct DwOpenWatch {
+    DW_ATOMIC_U64 nudge_at; /* 0 while the worker is not opening anything */
+    pthread_t thread;
+    bool in_use;
+} DwOpenWatch;
+
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t stop;
+    DwOpenWatch slots[DW_OPEN_WATCH_MAX];
+    uint32_t used;
+    pthread_t dog;
+    bool dog_running;
+} g_open_watch = { .lock = PTHREAD_MUTEX_INITIALIZER, .stop = PTHREAD_COND_INITIALIZER };
+
+static void dw_open_nudge_handler(int sig) {
+    (void)sig;
+}
+
+static void *dw_open_watchdog_main(void *arg) {
+    (void)arg;
+    (void)pthread_mutex_lock(&g_open_watch.lock);
+    while (g_open_watch.used > 0u) {
+        struct timespec tick = { 0, 10000000L };
+        (void)pthread_cond_timedwait_relative_np(&g_open_watch.stop, &g_open_watch.lock, &tick);
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (uint32_t i = 0u; i < DW_OPEN_WATCH_MAX; i++) {
+            DwOpenWatch *w = &g_open_watch.slots[i];
+            uint64_t due = atomic_load_explicit(&w->nudge_at, memory_order_relaxed);
+            if (w->in_use && due != 0u && now >= due) {
+                (void)pthread_kill(w->thread, SIGURG);
+            }
+        }
+    }
+    g_open_watch.dog_running = false;
+    (void)pthread_cond_broadcast(&g_open_watch.stop);
+    (void)pthread_mutex_unlock(&g_open_watch.lock);
+    return NULL;
+}
+
+/* SIGURG is ignored by default, so a late nudge is harmless. Leave it alone if the app uses it. */
+static bool dw_open_nudge_install(void) {
+    struct sigaction cur;
+    if (sigaction(SIGURG, NULL, &cur) != 0) {
+        return false;
+    }
+    if ((cur.sa_flags & SA_SIGINFO) == 0 && cur.sa_handler == dw_open_nudge_handler) {
+        return true;
+    }
+    if ((cur.sa_flags & SA_SIGINFO) != 0 || (cur.sa_handler != SIG_DFL && cur.sa_handler != SIG_IGN)) {
+        return false;
+    }
+    struct sigaction own;
+    memset(&own, 0, sizeof(own));
+    own.sa_handler = dw_open_nudge_handler;
+    (void)sigemptyset(&own.sa_mask);
+    return sigaction(SIGURG, &own, NULL) == 0;
+}
+
+/* Called on the worker's own thread. */
+static DwOpenWatch *dw_open_watch_register(void) {
+    sigset_t urg;
+    (void)sigemptyset(&urg);
+    (void)sigaddset(&urg, SIGURG);
+    DwOpenWatch *mine = NULL;
+    (void)pthread_mutex_lock(&g_open_watch.lock);
+    if (dw_open_nudge_install() && pthread_sigmask(SIG_UNBLOCK, &urg, NULL) == 0) {
+        for (uint32_t i = 0u; i < DW_OPEN_WATCH_MAX && mine == NULL; i++) {
+            if (!g_open_watch.slots[i].in_use) {
+                mine = &g_open_watch.slots[i];
+            }
+        }
+    }
+    if (mine != NULL) {
+        atomic_store_explicit(&mine->nudge_at, 0u, memory_order_relaxed);
+        mine->thread = pthread_self();
+        mine->in_use = true;
+        g_open_watch.used++;
+        if (!g_open_watch.dog_running &&
+            pthread_create(&g_open_watch.dog, NULL, dw_open_watchdog_main, NULL) == 0) {
+            g_open_watch.dog_running = true;
+            (void)pthread_detach(g_open_watch.dog);
+        }
+    }
+    (void)pthread_mutex_unlock(&g_open_watch.lock);
+    return mine;
+}
+
+static void dw_open_watch_unregister(DwOpenWatch *w) {
+    if (w == NULL) {
+        return;
+    }
+    (void)pthread_mutex_lock(&g_open_watch.lock);
+    w->in_use = false;
+    if (--g_open_watch.used == 0u) {
+        (void)pthread_cond_broadcast(&g_open_watch.stop);
+    }
+    (void)pthread_mutex_unlock(&g_open_watch.lock);
+}
+
+/* openat() for folders. Returns -1 with *out_err set when it fails for good. */
+static int dw_open_folder(DwScannerWorkerCtx *ctx,
+                          DwOpenWatch *watch,
+                          int dirfd,
+                          const char *name,
+                          int flags,
+                          int *out_err) {
+    uint64_t patience = ctx->backend->is_local_fixed_vol ? DW_OPEN_PATIENCE_NS : 0u;
+    for (uint32_t tries = 1u;; tries++) {
+        if (watch != NULL && patience != 0u) {
+            atomic_store_explicit(&watch->nudge_at,
+                                  clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + patience,
+                                  memory_order_relaxed);
+        }
+        int fd = openat(dirfd, name, flags);
+        *out_err = (fd < 0) ? errno : 0;
+        if (watch != NULL) {
+            atomic_store_explicit(&watch->nudge_at, 0u, memory_order_relaxed);
+        }
+        if (fd >= 0 || *out_err != EINTR || tries >= DW_OPEN_MAX_TRIES || dw_wq_is_cancelled(ctx->wq)) {
+            return fd;
+        }
+        patience *= 2u;
+    }
+}
 
 /* ============================================================================
  * Safe Unaligned Buffer Readers & Path Builders
@@ -1068,6 +1213,7 @@ DwScannerWorkerScratch *dw_scanner_backend_scratch_create(void) {
     for (size_t i = 0u; i < DW_LOCAL_FD_STACK_MAX; i++) {
         scratch->frames[i].dirfd = -1;
     }
+    scratch->watch = dw_open_watch_register();
     return scratch;
 }
 
@@ -1075,6 +1221,7 @@ void dw_scanner_backend_scratch_destroy(DwScannerWorkerScratch *scratch) {
     if (scratch == NULL) {
         return;
     }
+    dw_open_watch_unregister(scratch->watch);
     free(scratch->bulk_buf);
     free(scratch->batch);
     free(scratch->pending_dirs);
@@ -1186,6 +1333,128 @@ static DwError dw_darwin_flush_cache_meta(DwScannerWorkerCtx *ctx,
         dw_darwin_disable_recording(ctx);
     }
     return DW_OK;
+}
+
+/* ============================================================================
+ * Large Folder Warm-Up
+ * ============================================================================
+ *
+ * One listing call fetches the metadata of every file in turn. For a cache folder with
+ * 50,000 files that are not in memory yet, that is seconds of single 4 KB reads on one
+ * thread. Ask for the same attributes from several threads first, so the listing finds
+ * them in memory.
+ */
+
+#define DW_WARM_MIN_ENTRIES 4096u
+#define DW_WARM_THREADS 8u
+#define DW_WARM_CHUNK 32u
+#define DW_WARM_COLD_NS_PER_ENTRY 12000u
+
+typedef struct DwFolderWarmer {
+    int dirfd;
+    char *names;
+    uint32_t *name_offs;
+    uint32_t count;
+    bool use_cmnext;
+    DW_ATOMIC_U32 next;
+    DW_ATOMIC_U32 stop;
+    pthread_t threads[DW_WARM_THREADS];
+    uint32_t thread_count;
+} DwFolderWarmer;
+
+static void *dw_folder_warmer_main(void *arg) {
+    DwFolderWarmer *w = (DwFolderWarmer *)arg;
+    struct attrlist al;
+    memset(&al, 0, sizeof(al));
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.commonattr = ATTR_CMN_FILEID;
+    al.fileattr = ATTR_FILE_ALLOCSIZE;
+    al.forkattr = w->use_cmnext ? (ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS) : 0u;
+    const unsigned int opts = FSOPT_NOFOLLOW | (w->use_cmnext ? FSOPT_ATTR_CMN_EXTENDED : 0u);
+    while (atomic_load_explicit(&w->stop, memory_order_relaxed) == 0u) {
+        uint32_t first = atomic_fetch_add_explicit(&w->next, DW_WARM_CHUNK, memory_order_relaxed);
+        if (first >= w->count) {
+            break;
+        }
+        uint32_t end = (w->count - first > DW_WARM_CHUNK) ? first + DW_WARM_CHUNK : w->count;
+        for (uint32_t i = first; i < end; i++) {
+            uint8_t buf[64];
+            (void)getattrlistat(w->dirfd, w->names + w->name_offs[i], &al, buf, sizeof(buf), opts);
+        }
+    }
+    return NULL;
+}
+
+static void dw_folder_warmer_finish(DwFolderWarmer *w) {
+    if (w == NULL) {
+        return;
+    }
+    atomic_store_explicit(&w->stop, 1u, memory_order_relaxed);
+    for (uint32_t i = 0u; i < w->thread_count; i++) {
+        (void)pthread_join(w->threads[i], NULL);
+    }
+    free(w->names);
+    free(w->name_offs);
+    free(w);
+}
+
+static uint32_t dw_folder_entry_count(int dirfd) {
+    struct attrlist al;
+    memset(&al, 0, sizeof(al));
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.dirattr = ATTR_DIR_ENTRYCOUNT;
+    uint32_t out[2] = { 0u, 0u };
+    return (fgetattrlist(dirfd, &al, out, sizeof(out), 0u) == 0) ? out[1] : 0u;
+}
+
+/* Returns NULL when the folder is too small to gain anything. skip entries are listed already. */
+static DwFolderWarmer *dw_folder_warmer_start(int dirfd, uint32_t skip, bool use_cmnext) {
+    uint32_t total = dw_folder_entry_count(dirfd);
+    if (total < skip || total - skip < DW_WARM_MIN_ENTRIES) {
+        return NULL;
+    }
+    DwFolderWarmer *w = (DwFolderWarmer *)calloc(1u, sizeof(*w));
+    int fd = (w != NULL) ? openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+    DIR *dp = (fd >= 0) ? fdopendir(fd) : NULL;
+    if (dp == NULL) {
+        if (fd >= 0) {
+            (void)close(fd);
+        }
+        free(w);
+        return NULL;
+    }
+    size_t used = 0u;
+    size_t cap = (size_t)total * 32u;
+    w->dirfd = dirfd;
+    w->use_cmnext = use_cmnext;
+    w->names = (char *)malloc(cap);
+    w->name_offs = (uint32_t *)malloc((size_t)total * sizeof(*w->name_offs));
+    struct dirent *de = NULL;
+    while (w->names != NULL && w->name_offs != NULL && w->count < total && (de = readdir(dp)) != NULL) {
+        if (skip > 0u) {
+            skip--;
+            continue;
+        }
+        size_t len = strlen(de->d_name) + 1u;
+        if (len > cap - used) {
+            char *grown = (cap <= UINT32_MAX / 4u) ? (char *)realloc(w->names, cap * 2u) : NULL;
+            if (grown == NULL) {
+                break;
+            }
+            w->names = grown;
+            cap *= 2u;
+        }
+        memcpy(w->names + used, de->d_name, len);
+        w->name_offs[w->count++] = (uint32_t)used;
+        used += len;
+    }
+    (void)closedir(dp);
+    for (uint32_t i = 0u; i < DW_WARM_THREADS && w->count > 0u; i++) {
+        if (pthread_create(&w->threads[w->thread_count], NULL, dw_folder_warmer_main, w) == 0) {
+            w->thread_count++;
+        }
+    }
+    return w;
 }
 
 /* ============================================================================
@@ -1666,17 +1935,28 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
 
     const uint32_t low_water =
         (ctx->backend->worker_count > 0u) ? (ctx->backend->worker_count * 4u) : 32u;
+    DwFolderWarmer *warmer = NULL;
+    bool first_list = true;
 
     for (;;) {
         if (dw_wq_is_cancelled(ctx->wq)) {
             break;
         }
 
+        const uint64_t list_start = first_list ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0u;
         int retcount = getattrlistbulk(dirfd,
                                        &al,
                                        scratch->bulk_buf,
                                        scratch->bulk_buf_cap,
                                        bulk_opts);
+        if (first_list && retcount > 0) {
+            first_list = false;
+            if (retcount >= 512 && ctx->backend->is_local_fixed_vol &&
+                clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - list_start >
+                    (uint64_t)retcount * DW_WARM_COLD_NS_PER_ENTRY) {
+                warmer = dw_folder_warmer_start(dirfd, (uint32_t)retcount, use_cmnext);
+            }
+        }
         if (retcount < 0) {
             int e = errno;
             if (e == EINTR) {
@@ -2472,6 +2752,7 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
             }
         }
     }
+    dw_folder_warmer_finish(warmer);
 
     if (dir_regular > 0u) {
         scratch->clone_heavy = (uint64_t)dir_clone_dups * 4u >= (uint64_t)dir_regular * 3u;
@@ -2491,16 +2772,8 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
     int root_fd = -1;
     int root_open_err = 0;
     for (uint32_t attempt = 0u; attempt < 32u; attempt++) {
-        root_fd = open(item->path, open_flags);
-        if (root_fd >= 0) {
-            root_open_err = 0;
-            break;
-        }
-        root_open_err = errno;
-        if (root_open_err == EINTR) {
-            continue;
-        }
-        if ((root_open_err == EMFILE || root_open_err == ENFILE) &&
+        root_fd = dw_open_folder(ctx, scratch->watch, AT_FDCWD, item->path, open_flags, &root_open_err);
+        if (root_fd < 0 && (root_open_err == EMFILE || root_open_err == ENFILE) &&
             !dw_wq_is_cancelled(ctx->wq)) {
             struct timespec ts;
             ts.tv_sec = 0;
@@ -2701,20 +2974,9 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
             continue;
         }
 
-        int child_fd = -1;
         int open_err = 0;
-        for (;;) {
-            child_fd = openat(parent->dirfd, child_name, child_open_flags);
-            if (child_fd >= 0) {
-                open_err = 0;
-                break;
-            }
-            open_err = errno;
-            if (open_err == EINTR && !dw_wq_is_cancelled(ctx->wq)) {
-                continue;
-            }
-            break;
-        }
+        int child_fd =
+            dw_open_folder(ctx, scratch->watch, parent->dirfd, child_name, child_open_flags, &open_err);
 
         /* Release parent FD early once its final child has been opened. */
         if (parent->child_next >= parent->child_end && parent->dirfd >= 0) {
