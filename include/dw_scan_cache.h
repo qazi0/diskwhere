@@ -103,8 +103,8 @@ void dw_relist_mark_opened(DwRelist *relist);
 /* A child folder in the new listing. Returns true and its node when it is known already. */
 bool dw_relist_match(DwRelist *relist, const char *name, size_t name_len, uint64_t file_id, DwNodeId *out_node);
 
-/* Newest FSEvents position, and the ID of the history it belongs to. */
-uint64_t dw_scan_cache_current_event_id(void);
+/* FSEvents position from which the next rescan must read, and the ID of that history. */
+uint64_t dw_scan_cache_start_event_id(uint64_t root_dev);
 bool dw_scan_cache_volume_uuid(uint64_t root_dev, uint8_t out_uuid[16]);
 bool dw_scan_cache_root_matches(const char *physical_root, uint64_t root_dev, uint64_t root_file_id);
 

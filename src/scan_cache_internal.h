@@ -102,7 +102,7 @@ void dw_saved_advance(const DwScanCacheIdentity *id, uint64_t event_id);
 
 /*
  * Everything that changed below the scanned folder since an event. False when FSEvents
- * cannot tell. out_event_id is a position before the call.
+ * cannot tell. out_event_id is where the rescan after this one must start.
  */
 bool dw_fsevents_changes(const DwScanCacheIdentity *id, const DwSavedScan *saved, const DwRootMatch *match,
                          DwDirtySet *out, uint64_t *out_event_id, const DW_ATOMIC_U32 *cancel_requested);

@@ -538,7 +538,7 @@ static DwError dw_coordinator_reset_for_full_scan(DwScanner *scanner,
         if (io_snaps_probed != NULL) *io_snaps_probed = scanner->backend.snapshots_probed;
         if (io_snap_fingerprint != NULL) *io_snap_fingerprint = scanner->backend.snapshot_fingerprint;
         if (scanner->opts.save_cache) {
-            scanner->full_start_event_id = dw_scan_cache_current_event_id();
+            scanner->full_start_event_id = dw_scan_cache_start_event_id(scanner->backend.root_dev);
             scanner->has_volume_uuid =
                 dw_scan_cache_volume_uuid(scanner->backend.root_dev, scanner->volume_uuid);
         }
@@ -582,7 +582,7 @@ static DwError dw_coordinator_reset_for_full_scan(DwScanner *scanner,
     dw_atomic_store_u32(&scanner->backend.queued_dirs, 0u, DW_MO_RELAXED);
 
     if (scanner->opts.save_cache) {
-        scanner->full_start_event_id = dw_scan_cache_current_event_id();
+        scanner->full_start_event_id = dw_scan_cache_start_event_id(scanner->backend.root_dev);
     }
     return DW_OK;
 }
@@ -646,7 +646,7 @@ static void dw_coordinator_thread_main(void *raw) {
     const bool cache_enabled = vol_cache_eligible && (scanner->opts.save_cache || scanner->opts.use_cache);
     if (cache_enabled) {
         scanner->cache_recorder = dw_scanner_new_recorder(scanner);
-        scanner->full_start_event_id = dw_scan_cache_current_event_id();
+        scanner->full_start_event_id = dw_scan_cache_start_event_id(scanner->backend.root_dev);
         scanner->has_volume_uuid =
             dw_scan_cache_volume_uuid(scanner->backend.root_dev, scanner->volume_uuid);
     }

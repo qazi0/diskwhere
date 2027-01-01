@@ -1252,11 +1252,12 @@ static void dw_find_sources_block(void *ctx, uint32_t block, uint32_t worker) {
     }
 }
 
-static void dw_drop_known_sources(DwRefPass *pass, uint32_t i, uint32_t run, uint32_t worker) {
+/* Nodes in bits that have a ref: node in the high half, ref in the low one. */
+static void dw_collect_known_nodes(DwRefPass *pass, uint32_t i, uint32_t run, uint32_t worker) {
     const DwNodeId node = dw_rec_ref(pass->r->rec, i)->node_id;
     (void)run;
     if (dw_bit_get(pass->bits, node)) {
-        dw_pass_push(pass, &pass->found[worker], node);
+        dw_pass_push(pass, &pass->found[worker], ((uint64_t)node << 32) | i);
     }
 }
 
@@ -1286,12 +1287,12 @@ static bool dw_source_candidates(DwRescan *r, const DwWanted *wanted, uint32_t c
             free(job->found[w].v);
         }
         pass.r = r;
-        pass.fn = dw_drop_known_sources;
+        pass.fn = dw_collect_known_nodes;
         pass.bits = bits;
         ok = ok && (all.n == 0u || dw_ref_pass_run(&pass));
         for (uint32_t w = 0u; w < DW_PARALLEL_MAX; w++) {
             for (uint32_t i = 0u; i < pass.found[w].n; i++) {
-                dw_bit_clear(bits, (DwNodeId)pass.found[w].v[i]);
+                dw_bit_clear(bits, (DwNodeId)(pass.found[w].v[i] >> 32));
             }
         }
         for (uint32_t i = 0u; i < all.n && ok; i++) {
@@ -1604,10 +1605,44 @@ static bool dw_find_touched(DwRescan *r, DwKeySet *keys) {
 }
 
 /*
+ * A file found on the disk can have refs that no touched key led to, because its sharing
+ * changed since. Touch their keys as well. *again tells that the members must be found anew.
+ */
+static bool dw_touch_known_keys(DwRescan *r, const DwShare *found, uint32_t n, DwKeySet *keys, bool *again) {
+    if (n == 0u) {
+        return true;
+    }
+    DwRefPass pass;
+    memset(&pass, 0, sizeof(pass));
+    uint64_t *bits = (uint64_t *)calloc(dw_bit_words(r->tree->count), sizeof(*bits));
+    bool ok = bits != NULL;
+    for (uint32_t i = 0u; i < n && ok; i++) {
+        dw_bit_set(bits, found[i].node);
+    }
+    pass.r = r;
+    pass.fn = dw_collect_known_nodes;
+    pass.bits = bits;
+    ok = ok && dw_ref_pass_run(&pass);
+    for (uint32_t w = 0u; w < DW_PARALLEL_MAX && ok; w++) {
+        for (uint32_t i = 0u; i < pass.found[w].n && ok; i++) {
+            const uint32_t ref = (uint32_t)pass.found[w].v[i];
+            for (uint32_t k = ref; k < ref + dw_ref_run(r->rec, ref) && ok; k++) {
+                bool added = false;
+                ok = dw_keys_add(keys, dw_ref_key(dw_rec_ref(r->rec, k)), &added);
+                *again = true;
+            }
+        }
+    }
+    dw_ref_pass_free(&pass);
+    free(bits);
+    return ok;
+}
+
+/*
  * New clones of a file without clones so far. Its inode is their clone ID, which leads
  * straight to it. The same works for a hard link unless the disk names the new link.
  */
-static bool dw_add_originals(DwShareSet *s, const DwKeySet *keys) {
+static bool dw_add_originals(DwShareSet *s, DwKeySet *keys, bool *again) {
     DwRescan *r = s->r;
     DwVec64 inodes = { NULL, 0u, 0u };
     DwKeySet seen;
@@ -1647,10 +1682,12 @@ static bool dw_add_originals(DwShareSet *s, const DwKeySet *keys) {
         dw_ask_disk(s, s->order, asked);
         for (uint32_t i = 0u; i < asked; i++) {
             const DwShare m = s->v[first + i];
-            if (m.live && (m.kind != 0u || m.nlink > 1u)) {
+            /* An original that was changed since has another clone ID and is no partner any more */
+            if (m.live && ((m.kind != 0u && m.clone_id == m.inode) || m.nlink > 1u)) {
                 s->v[s->n++] = m;
             }
         }
+        ok = dw_touch_known_keys(r, &s->v[first], s->n - first, keys, again);
     }
     free(inodes.v);
     free(nodes);
@@ -1709,8 +1746,12 @@ static DwError dw_settle_sharing(DwRescan *r) {
         dw_keys_free(&keys);
         return DW_OK;
     }
-    ok = ok && dw_find_members(r, &keys, &s) && dw_add_originals(&s, &keys) &&
-         dw_add_missing_partners(&s, &keys, &r->stamp.uncertain_bytes) && dw_settle_links(&s) && dw_settle_clones(&s);
+    for (bool again = true; ok && again;) {
+        again = false;
+        s.n = 0u;
+        ok = dw_find_members(r, &keys, &s) && dw_add_originals(&s, &keys, &again);
+    }
+    ok = ok && dw_add_missing_partners(&s, &keys, &r->stamp.uncertain_bytes) && dw_settle_links(&s) && dw_settle_clones(&s);
 
     DwFileUpdate *updates = (DwFileUpdate *)malloc(((size_t)s.n + 1u) * sizeof(*updates));
     uint32_t n = 0u;

@@ -987,8 +987,17 @@ DwError dw_saved_load(const DwSavedScan *saved, DwTree *tree, DwScanCacheRecorde
  * FSEvents: What Changed Since A Scan
  * ============================================================================ */
 
-uint64_t dw_scan_cache_current_event_id(void) {
-    return (uint64_t)FSEventsGetCurrentEventId();
+/*
+ * Where the next rescan starts to read changes: a minute before now. FSEvents merges a change
+ * into an event from seconds ago for the same folder, and then it has that event's ID. A
+ * rescan that starts right after the last scan would miss it. Listing those few folders twice
+ * costs nothing.
+ */
+uint64_t dw_scan_cache_start_event_id(uint64_t root_dev) {
+    const uint64_t now = (uint64_t)FSEventsGetCurrentEventId();
+    const CFAbsoluteTime before = CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970 - 60.0;
+    const uint64_t id = (uint64_t)FSEventsGetLastEventIdForDeviceBeforeTime((dev_t)(int32_t)(uint32_t)root_dev, before);
+    return (id == 0u || id > now) ? now : id;
 }
 
 bool dw_scan_cache_volume_uuid(uint64_t root_dev, uint8_t out_uuid[16]) {
@@ -1290,11 +1299,10 @@ static bool dw_wait_for_history(DwEventQuery *q, uint64_t full_scan_ms, const DW
 }
 
 /* Cause an event in the marker folder once the history is complete, and wait for it. */
-static bool dw_pass_barrier(DwEventQuery *q, const char *barrier, uint64_t *event_id, const DW_ATOMIC_U32 *cancel_requested) {
+static bool dw_pass_barrier(DwEventQuery *q, const char *barrier, const DW_ATOMIC_U32 *cancel_requested) {
     char probe[DW_PATH_MAX];
     const int n = snprintf(probe, sizeof(probe), "%s/.probe", barrier);
     atomic_store_explicit(&q->barrier_armed, 1u, memory_order_release);
-    *event_id = (uint64_t)FSEventsGetCurrentEventId();
     const int fd = (n > 0 && (size_t)n < sizeof(probe))
                        ? open(probe, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600)
                        : -1;
@@ -1332,7 +1340,8 @@ bool dw_fsevents_changes(const DwScanCacheIdentity *id, const DwSavedScan *saved
     CFArrayRef paths = (watched[0] != NULL && (!use_barrier || watched[1] != NULL))
                            ? CFArrayCreate(kCFAllocatorDefault, (const void **)watched, watched_count, &kCFTypeArrayCallBacks)
                            : NULL;
-    uint64_t event_id = (uint64_t)FSEventsGetCurrentEventId();
+    const uint64_t start_id = dw_scan_cache_start_event_id(id->root_dev);
+    *out_event_id = (start_id > saved->event_id) ? start_id : saved->event_id;
     FSEventStreamContext context = { 0, &q, NULL, NULL, NULL };
     FSEventStreamRef stream =
         (paths != NULL)
@@ -1348,8 +1357,9 @@ bool dw_fsevents_changes(const DwScanCacheIdentity *id, const DwSavedScan *saved
         if (FSEventStreamStart(stream)) {
             ok = dw_wait_for_history(&q, saved->full_scan_ms, cancel_requested);
             if (ok && use_barrier) {
-                ok = dw_pass_barrier(&q, barrier, &event_id, cancel_requested);
-            } else if (ok) {
+                ok = dw_pass_barrier(&q, barrier, cancel_requested);
+            }
+            if (ok) {
                 FSEventStreamFlushSync(stream);
             }
             FSEventStreamStop(stream);
@@ -1372,8 +1382,7 @@ bool dw_fsevents_changes(const DwScanCacheIdentity *id, const DwSavedScan *saved
     if (use_barrier) {
         (void)rmdir(barrier);
     }
-    *out_event_id = event_id;
-    return ok && !q.need_full && event_id >= saved->event_id && !dw_is_cancelled(cancel_requested);
+    return ok && !q.need_full && (uint64_t)FSEventsGetCurrentEventId() >= saved->event_id && !dw_is_cancelled(cancel_requested);
 }
 
 /* ============================================================================
@@ -1667,7 +1676,7 @@ void dw_cache_recorder_mark_failed(DwScanCacheRecorder *rec) { (void)rec; }
 void dw_cache_recorder_mark_external(DwScanCacheRecorder *rec, const DwTree *tree, uint64_t dev, DwDedupTable *clone_dedup) {
     (void)rec; (void)tree; (void)dev; (void)clone_dedup;
 }
-uint64_t dw_scan_cache_current_event_id(void) { return 0u; }
+uint64_t dw_scan_cache_start_event_id(uint64_t root_dev) { (void)root_dev; return 0u; }
 bool dw_scan_cache_volume_uuid(uint64_t root_dev, uint8_t out_uuid[16]) {
     (void)root_dev;
     memset(out_uuid, 0, 16u);
