@@ -214,16 +214,20 @@ static void *dw_open_watchdog_main(void *arg) {
     return NULL;
 }
 
-/* SIGURG is ignored by default, so a late nudge is harmless. Leave it alone if the app uses it. */
+/*
+ * SIGURG is ignored by default, so a late nudge is harmless. Leave it alone if the app uses
+ * it. Only the handler tells: macOS keeps the flags of the program that started this one,
+ * and everything written in Go handles SIGURG with SA_SIGINFO.
+ */
 static bool dw_open_nudge_install(void) {
     struct sigaction cur;
     if (sigaction(SIGURG, NULL, &cur) != 0) {
         return false;
     }
-    if ((cur.sa_flags & SA_SIGINFO) == 0 && cur.sa_handler == dw_open_nudge_handler) {
+    if (cur.sa_handler == dw_open_nudge_handler) {
         return true;
     }
-    if ((cur.sa_flags & SA_SIGINFO) != 0 || (cur.sa_handler != SIG_DFL && cur.sa_handler != SIG_IGN)) {
+    if (cur.sa_handler != SIG_DFL && cur.sa_handler != SIG_IGN) {
         return false;
     }
     struct sigaction own;

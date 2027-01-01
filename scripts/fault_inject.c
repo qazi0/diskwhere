@@ -5,6 +5,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -20,6 +21,15 @@
             (const void *)(uintptr_t)&fake, (const void *)(uintptr_t)&real }
 
 static _Atomic int fired;
+
+/* What a process inherits from a parent that handles SIGURG, such as any Go program. */
+__attribute__((constructor)) static void leave_signal_flags(void) {
+    struct sigaction inherited;
+    memset(&inherited, 0, sizeof(inherited));
+    inherited.sa_handler = SIG_DFL;
+    inherited.sa_flags = SA_SIGINFO | SA_RESTART;
+    (void)sigaction(SIGURG, &inherited, NULL);
+}
 
 /* Returns true when the call must fail with errno already set. */
 static int inject(int dirfd, const char *path, int flags) {
