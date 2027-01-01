@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(diskwhere
-    VERSION 1.1.2
+    VERSION 1.1.3
     DESCRIPTION "Cross-platform pure C17 visual disk analyzer"
     LANGUAGES C
 )
@@ -139,6 +139,7 @@ add_library(diskwhere_core STATIC
     src/platform.c
     src/scanner.c
     src/scan_cache.c
+    src/rescan.c
     ${DISKWHERE_SCANNER_BACKEND_SRC}
     src/classifier.c
     src/worktree.c
@@ -218,6 +219,7 @@ if(DISKWHERE_BUILD_TESTS)
     foreach(_diskwhere_test_name
         test_core
         test_scanner
+        test_rescan
         test_classifier
         test_worktree
         test_snapshot

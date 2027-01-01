@@ -1298,9 +1298,62 @@ static inline bool dw_darwin_recording_active(const DwScannerWorkerCtx *ctx) {
 
 static void dw_darwin_disable_recording(DwScannerWorkerCtx *ctx) {
     dw_cache_recorder_mark_failed(ctx->cache_recorder);
-    if (ctx->shallow_table != NULL) {
-        dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
+}
+
+/* Collect one shared file of the current batch. Files of other devices cannot be tracked. */
+static void dw_darwin_record_shared(DwScannerWorkerCtx *ctx, DwScannerWorkerScratch *scratch, uint32_t *count,
+                                    uint64_t dev, const DwCacheSharedRef *ref) {
+    if (!dw_darwin_recording_active(ctx)) {
+        return;
     }
+    if (dev != ctx->backend->root_dev || !dw_ensure_batch_shared_cap(scratch, *count + 1u)) {
+        dw_darwin_disable_recording(ctx);
+        return;
+    }
+    scratch->batch_shared_refs[(*count)++] = *ref;
+}
+
+static uint16_t dw_clamp_nlink(uint32_t n) {
+    return (n < UINT16_MAX) ? (uint16_t)n : UINT16_MAX;
+}
+
+/* Returns true when the listed folder is known already and only its times and flags were refreshed. */
+static bool dw_darwin_match_known(DwScannerWorkerCtx *ctx, DwRelist *relist, int dirfd, const char *name, size_t name_len,
+                                  uint64_t file_id, uint32_t node_flags, int64_t birthtime, int64_t mtime) {
+    /*
+     * Taking permissions away from a folder is reported for its parent only, so check here
+     * whether it can still be read, and scan it like a new one when not.
+     */
+    char cname[DW_NAME_MAX];
+    if (name_len >= sizeof(cname)) {
+        return false;
+    }
+    memcpy(cname, name, name_len);
+    cname[name_len] = '\0';
+    DwNodeId known = DW_NODE_NONE;
+    if (faccessat(dirfd, cname, R_OK | X_OK, AT_EACCESS) != 0 ||
+        !dw_relist_match(relist, name, name_len, file_id, &known)) {
+        return false;
+    }
+    const uint32_t live = DW_FLAG_HIDDEN | DW_FLAG_COMPRESSED | DW_FLAG_FIRMLINK;
+    uint32_t set_flags = node_flags & live;
+    uint32_t clear_flags = ~node_flags & live;
+    if (ctx->opts->check_tm_xattr && dw_is_tm_xattr_candidate(name, name_len)) {
+        if (dw_probe_child_tm_excluded(dirfd, name, name_len)) {
+            set_flags |= DW_FLAG_TM_EXCLUDED;
+        } else {
+            clear_flags |= DW_FLAG_TM_EXCLUDED;
+        }
+    }
+    bool changed = false;
+    if (dw_tree_update_dir_meta(ctx->tree, known, (birthtime > 0) ? birthtime : mtime, mtime, set_flags, clear_flags,
+                                &changed) != DW_OK) {
+        dw_darwin_disable_recording(ctx);
+    }
+    if (changed) {
+        dw_atomic_store_u32_rel(&ctx->backend->meta_changed, 1u);
+    }
+    return true;
 }
 
 static DwError dw_darwin_flush_cache_meta(DwScannerWorkerCtx *ctx,
@@ -1328,12 +1381,8 @@ static DwError dw_darwin_flush_cache_meta(DwScannerWorkerCtx *ctx,
      * incremental scans it invalidates the attempt so reconciliation restarts
      * cleanly as a full scan with recording disabled.
      */
-    if (dw_cache_recorder_add_batch_meta(ctx->cache_recorder,
-                                         scratch->batch_dir_didx,
-                                         scratch->batch_dir_inos,
-                                         dir_ino_count,
-                                         scratch->batch_shared_refs,
-                                         shared_count) != DW_OK) {
+    if (dw_cache_recorder_add(ctx->cache_recorder, scratch->batch_dir_didx, scratch->batch_dir_inos, dir_ino_count,
+                              scratch->batch_shared_refs, shared_count) != DW_OK) {
         dw_darwin_disable_recording(ctx);
     }
     return DW_OK;
@@ -1526,7 +1575,7 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
                                             size_t parent_len,
                                             int dirfd,
                                             bool is_cache_dir,
-                                            DwShallowDirInfo *shallow) {
+                                            DwRelist *relist) {
     int dupfd = dup(dirfd);
     if (dupfd < 0) {
         dw_atomic_add_u64(&ctx->progress->errors_other, 1u);
@@ -1642,34 +1691,14 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
             }
         }
 
-        if (is_dir && shallow != NULL) {
+        if (is_dir && relist != NULL) {
             uint32_t boundary_mask = ctx->backend->is_volume_root_scan
                                          ? (uint32_t)DW_FLAG_MOUNTPOINT
                                          : (uint32_t)(DW_FLAG_MOUNTPOINT | DW_FLAG_FIRMLINK);
             bool blocked = (flags & DW_FLAG_DATALESS) != 0u ||
                            (ctx->opts->stay_on_filesystem && (flags & boundary_mask) != 0u);
-            DwNodeId survived_id = DW_NODE_NONE;
-            if (!blocked &&
-                dw_shallow_match_and_mark_observed(shallow, name, name_len,
-                                                   (uint64_t)st.st_ino, &survived_id)) {
-                int64_t sbt = (int64_t)st.st_birthtimespec.tv_sec;
-                int64_t smt = (int64_t)st.st_mtimespec.tv_sec;
-                if (sbt <= 0) {
-                    sbt = smt;
-                }
-                uint32_t set_fl = flags & DW_FLAG_HIDDEN;
-                uint32_t clr_fl = (~flags) & DW_FLAG_HIDDEN;
-                if (ctx->opts->check_tm_xattr && dw_is_tm_xattr_candidate(name, name_len)) {
-                    if (dw_probe_child_tm_excluded(dirfd, name, name_len)) {
-                        set_fl |= DW_FLAG_TM_EXCLUDED;
-                    } else {
-                        clr_fl |= DW_FLAG_TM_EXCLUDED;
-                    }
-                }
-                if (dw_tree_update_dir_meta(ctx->tree, survived_id, sbt, smt, set_fl, clr_fl) != DW_OK) {
-                    dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
-                    dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
-                }
+            if (!blocked && dw_darwin_match_known(ctx, relist, dirfd, name, name_len, (uint64_t)st.st_ino, flags,
+                                                  (int64_t)st.st_birthtimespec.tv_sec, (int64_t)st.st_mtimespec.tv_sec)) {
                 continue;
             }
         }
@@ -1694,29 +1723,9 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
                 }
                 if (is_reg && st.st_nlink > 1u) {
                     const uint64_t raw_alloc = alloc_bytes;
-                    if (dw_darwin_recording_active(ctx)) {
-                        if (!dw_ensure_batch_shared_cap(scratch, batch_shared_count + 1u)) {
-                            dw_darwin_disable_recording(ctx);
-                        } else {
-                            int64_t hbt = (int64_t)st.st_birthtimespec.tv_sec;
-                            int64_t hmt = (int64_t)st.st_mtimespec.tv_sec;
-                            int64_t hacq = (hbt > hmt) ? hbt : hmt;
-                            uint32_t hacq_u32 = (hacq <= 0) ? 0u
-                                                            : ((hacq < (int64_t)UINT32_MAX) ? (uint32_t)hacq : UINT32_MAX);
-                            DwCacheSharedRef *sr = &scratch->batch_shared_refs[batch_shared_count++];
-                            memset(sr, 0, sizeof(*sr));
-                            sr->key_lo = (uint64_t)st.st_ino;
-                            sr->file_id = (uint64_t)st.st_ino;
-                            sr->raw_alloc = raw_alloc;
-                            sr->logical_size = logical_bytes;
-                            sr->node_id = batch_count;
-                            sr->dev_id = (uint32_t)st.st_dev;
-                            sr->link_count = (uint32_t)st.st_nlink;
-                            sr->acquired_time = hacq_u32;
-                            sr->kind = DW_SHARED_KIND_HARDLINK;
-                            sr->from_worker = 1u;
-                        }
-                    }
+                    const DwCacheSharedRef link = { (uint64_t)st.st_ino, raw_alloc, batch_count,
+                                                    dw_clamp_nlink((uint32_t)st.st_nlink), DW_SHARED_KIND_HARDLINK, 0u };
+                    dw_darwin_record_shared(ctx, scratch, &batch_shared_count, (uint64_t)(uint32_t)st.st_dev, &link);
                     DwError derr = DW_OK;
                     bool is_first = dw_dedup_insert_if_absent(ctx->hardlink_dedup,
                                                               (uint64_t)(uint32_t)st.st_dev,
@@ -1857,7 +1866,7 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                                      size_t frame_idx,
                                      size_t local_fd_stack_max,
                                      bool check_tm_candidate,
-                                     DwShallowDirInfo *shallow) {
+                                     DwRelist *relist) {
     DwLocalDfsFrame *frame = &scratch->frames[frame_idx];
     const int dirfd = frame->dirfd;
     const DwNodeId dir_node_id = frame->dir_node_id;
@@ -1985,7 +1994,7 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                                                       parent_len,
                                                       dirfd,
                                                       frame->is_cache_dir,
-                                                      shallow);
+                                                      relist);
                 break;
             }
             if (e == EPERM || e == EACCES) {
@@ -2373,39 +2382,11 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                     (node_flags & DW_FLAG_DATALESS) != 0u ||
                     (ctx->opts->stay_on_filesystem &&
                      ((node_flags & DW_FLAG_MOUNTPOINT) != 0u || foreign_firmlink_chk));
-                if (shallow != NULL && !blocked_chk) {
-                    DwNodeId survived_id = DW_NODE_NONE;
-                    if (dw_shallow_match_and_mark_observed(shallow,
-                                                           name_ptr,
-                                                           name_len,
-                                                           has_file_id ? file_id : 0u,
-                                                           &survived_id)) {
-                        int64_t sbt = has_crtime ? (int64_t)crtime.tv_sec : 0;
-                        int64_t smt = has_modtime ? (int64_t)modtime.tv_sec : 0;
-                        if (sbt <= 0) {
-                            sbt = smt;
-                        }
-                        uint32_t set_fl = node_flags & DW_FLAG_HIDDEN;
-                        uint32_t clr_fl = (~node_flags) & DW_FLAG_HIDDEN;
-                        if (ctx->opts->check_tm_xattr &&
-                            dw_is_tm_xattr_candidate(name_ptr, name_len)) {
-                            if (dw_probe_child_tm_excluded(dirfd, name_ptr, name_len)) {
-                                set_fl |= DW_FLAG_TM_EXCLUDED;
-                            } else {
-                                clr_fl |= DW_FLAG_TM_EXCLUDED;
-                            }
-                        }
-                        if (dw_tree_update_dir_meta(ctx->tree,
-                                                    survived_id,
-                                                    sbt,
-                                                    smt,
-                                                    set_fl,
-                                                    clr_fl) != DW_OK) {
-                            dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
-                            dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
-                        }
-                        continue;
-                    }
+                if (relist != NULL && !blocked_chk &&
+                    dw_darwin_match_known(ctx, relist, dirfd, name_ptr, name_len, has_file_id ? file_id : 0u, node_flags,
+                                          has_crtime ? (int64_t)crtime.tv_sec : 0,
+                                          has_modtime ? (int64_t)modtime.tv_sec : 0)) {
+                    continue;
                 }
                 if (dw_darwin_recording_active(ctx)) {
                     if (!dw_ensure_batch_dir_inos_cap(scratch, batch_dir_ino_count + 1u)) {
@@ -2506,35 +2487,13 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
 
                     uint64_t dev_key = has_dev_id ? (uint64_t)(uint32_t)dev_id : ctx->backend->root_dev;
                     const uint64_t raw_alloc_for_cache = alloc_bytes;
-                    int64_t rec_bt = has_crtime ? (int64_t)crtime.tv_sec : 0;
-                    int64_t rec_mt = has_modtime ? (int64_t)modtime.tv_sec : 0;
-                    if (rec_bt <= 0) rec_bt = rec_mt;
-                    int64_t rec_acq = (rec_bt > rec_mt) ? rec_bt : rec_mt;
-                    uint32_t rec_acq_u32 =
-                        (rec_acq <= 0) ? 0u
-                                       : ((rec_acq < (int64_t)UINT32_MAX) ? (uint32_t)rec_acq : UINT32_MAX);
                     bool deduped = false;
 
                     /* Trap #1a: Hardlink deduplication on (dev_id, file_id) when linkcount > 1. */
                     if (is_reg && has_link_count && link_count > 1u && has_file_id) {
-                        if (dw_darwin_recording_active(ctx)) {
-                            if (!dw_ensure_batch_shared_cap(scratch, batch_shared_count + 1u)) {
-                                dw_darwin_disable_recording(ctx);
-                            } else {
-                                DwCacheSharedRef *sr = &scratch->batch_shared_refs[batch_shared_count++];
-                                memset(sr, 0, sizeof(*sr));
-                                sr->key_lo = file_id;
-                                sr->file_id = file_id;
-                                sr->raw_alloc = raw_alloc_for_cache;
-                                sr->logical_size = logical_bytes;
-                                sr->node_id = batch_count;
-                                sr->dev_id = (uint32_t)dev_key;
-                                sr->link_count = link_count;
-                                sr->acquired_time = rec_acq_u32;
-                                sr->kind = DW_SHARED_KIND_HARDLINK;
-                                sr->from_worker = 1u;
-                            }
-                        }
+                        const DwCacheSharedRef link = { file_id, raw_alloc_for_cache, batch_count,
+                                                        dw_clamp_nlink(link_count), DW_SHARED_KIND_HARDLINK, 0u };
+                        dw_darwin_record_shared(ctx, scratch, &batch_shared_count, dev_key, &link);
                         DwError derr = DW_OK;
                         bool is_first = dw_dedup_insert_if_absent(ctx->hardlink_dedup,
                                                                   dev_key,
@@ -2573,25 +2532,9 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                                 if ((ext_flags & EF_IS_PURGEABLE) != 0u) {
                                     tag |= DW_CLONE_TAG_PURGEABLE;
                                 }
-                                if (dw_darwin_recording_active(ctx)) {
-                                    if (!dw_ensure_batch_shared_cap(scratch, batch_shared_count + 1u)) {
-                                        dw_darwin_disable_recording(ctx);
-                                    } else {
-                                        DwCacheSharedRef *sr =
-                                            &scratch->batch_shared_refs[batch_shared_count++];
-                                        memset(sr, 0, sizeof(*sr));
-                                        sr->key_lo = clone_id;
-                                        sr->file_id = has_file_id ? file_id : 0u;
-                                        sr->raw_alloc = raw_alloc_for_cache;
-                                        sr->logical_size = logical_bytes;
-                                        sr->node_id = batch_count;
-                                        sr->dev_id = (uint32_t)dev_key;
-                                        sr->acquired_time = rec_acq_u32;
-                                        sr->kind = DW_SHARED_KIND_CLONE;
-                                        sr->clone_tag = tag;
-                                        sr->from_worker = 1u;
-                                    }
-                                }
+                                const DwCacheSharedRef clone = { clone_id, raw_alloc_for_cache, batch_count,
+                                                                 1u, DW_SHARED_KIND_CLONE, 0u };
+                                dw_darwin_record_shared(ctx, scratch, &batch_shared_count, dev_key, &clone);
                                 if (!deduped) {
                                     DwError derr = DW_OK;
                                     bool is_first = dw_dedup_insert_tagged(ctx->clone_dedup,
@@ -2620,24 +2563,9 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                             if (!deduped) {
                                 node_flags |= DW_FLAG_CLONE_PARTIAL;
                             }
-                            if (dw_darwin_recording_active(ctx)) {
-                                if (!dw_ensure_batch_shared_cap(scratch, batch_shared_count + 1u)) {
-                                    dw_darwin_disable_recording(ctx);
-                                } else {
-                                    DwCacheSharedRef *sr =
-                                        &scratch->batch_shared_refs[batch_shared_count++];
-                                    memset(sr, 0, sizeof(*sr));
-                                    sr->key_lo = has_clone_id ? clone_id : 0u;
-                                    sr->file_id = has_file_id ? file_id : 0u;
-                                    sr->raw_alloc = raw_alloc_for_cache;
-                                    sr->logical_size = logical_bytes;
-                                    sr->node_id = batch_count;
-                                    sr->dev_id = (uint32_t)dev_key;
-                                    sr->acquired_time = rec_acq_u32;
-                                    sr->kind = DW_SHARED_KIND_PARTIAL;
-                                    sr->from_worker = 1u;
-                                }
-                            }
+                            const DwCacheSharedRef partial = { has_clone_id ? clone_id : 0u, raw_alloc_for_cache, batch_count,
+                                                               1u, DW_SHARED_KIND_PARTIAL, 0u };
+                            dw_darwin_record_shared(ctx, scratch, &batch_shared_count, dev_key, &partial);
                         }
                     }
                 }
@@ -2788,16 +2716,12 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
         break;
     }
     if (root_fd < 0) {
-        if (item->expected_ino != 0u) {
-            /* P0-6: Planned incremental dir vanished or became unopenable before scan. */
-            dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
-        }
         if (root_open_err == EPERM || root_open_err == EACCES) {
             dw_tree_add_flags(ctx->tree, item->dir_node_id, DW_FLAG_EPERM_SKIPPED);
             dw_atomic_add_u64(&ctx->progress->errors_eperm, 1u);
-        } else if (item->depth > 0u && item->expected_ino == 0u &&
+        } else if (item->depth > 0u &&
                    (root_open_err == ENOENT || root_open_err == ENOTDIR || root_open_err == ELOOP)) {
-            /* Work-shed child directory vanished/replaced concurrently after pre-scan watermark. */
+            /* Gone or replaced since its parent was listed. The next scan gets an event for that. */
         } else {
             dw_atomic_add_u64(&ctx->progress->errors_other, 1u);
         }
@@ -2805,9 +2729,8 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
     }
 
     /*
-     * Defense-in-depth on directly queued directories (P0-6, P0-10, P1-26):
-     * Require successful fstat(), verify expected inode for incremental items,
-     * verify filesystem boundary, and refresh the directory's live metadata.
+     * The folder may have been replaced since it was queued. Check that it is still the
+     * expected one on this file system, and refresh its times and flags.
      */
     bool root_is_cache_dir =
         ctx->backend->has_cache_dir_id &&
@@ -2822,9 +2745,6 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
         } while (fst_rc != 0 && errno == EINTR);
         if (fst_rc != 0 || !S_ISDIR(fst.st_mode)) {
             dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
-            if (item->expected_ino != 0u) {
-                dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
-            }
             dw_atomic_add_u64(&ctx->progress->errors_other, 1u);
             (void)close(root_fd);
             return DW_OK;
@@ -2832,7 +2752,6 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
         if (item->expected_ino != 0u &&
             ((uint64_t)(uint32_t)fst.st_dev != ctx->backend->root_dev ||
              (uint64_t)fst.st_ino != item->expected_ino)) {
-            dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
             (void)close(root_fd);
             return DW_OK;
         }
@@ -2854,9 +2773,6 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
                            (uint64_t)(uint32_t)fst.st_dev == ctx->backend->root_dev);
 #endif
             if (foreign_dev || is_dl || foreign_fl) {
-                if (item->expected_ino != 0u) {
-                    dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
-                }
                 uint32_t bfl = (foreign_dev ? DW_FLAG_MOUNTPOINT : 0u) |
                                (is_dl ? DW_FLAG_DATALESS : 0u) |
                                (foreign_fl ? DW_FLAG_FIRMLINK : 0u);
@@ -2872,16 +2788,13 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
             const char *sl = strrchr(item->path, '/');
             const char *bn = (sl != NULL) ? (sl + 1) : item->path;
             uint32_t hfl = (bn[0] == '.' || (fst.st_flags & UF_HIDDEN) != 0u) ? DW_FLAG_HIDDEN : 0u;
-            if (dw_tree_update_dir_meta(ctx->tree,
-                                        item->dir_node_id,
-                                        dbt,
-                                        dmt,
-                                        hfl,
-                                        (~hfl) & DW_FLAG_HIDDEN) != DW_OK) {
+            bool changed = false;
+            if (dw_tree_update_dir_meta(ctx->tree, item->dir_node_id, dbt, dmt, hfl, (~hfl) & DW_FLAG_HIDDEN,
+                                        &changed) != DW_OK) {
                 dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
-                if (item->expected_ino != 0u) {
-                    dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
-                }
+            }
+            if (changed) {
+                dw_atomic_store_u32_rel(&ctx->backend->meta_changed, 1u);
             }
         }
     }
@@ -2910,20 +2823,20 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
     f0->child_next = 0u;
     f0->child_end = 0u;
 
-    DwShallowDirInfo *shallow =
-        (item->shallow_idx != DW_SHALLOW_NONE)
-            ? dw_shallow_table_get_mut(ctx->shallow_table, item->shallow_idx)
-            : NULL;
+    DwRelist *relist = dw_rescan_relist(ctx->rescan, item->shallow_idx);
+    if (relist != NULL) {
+        dw_relist_mark_opened(relist);
+    }
     const char *slash0 = strrchr(scratch->dfs_path_buf, '/');
     const char *base0 = (slash0 != NULL) ? (slash0 + 1) : scratch->dfs_path_buf;
     size_t base0_len =
         (slash0 != NULL) ? (root_path_len - (size_t)(base0 - scratch->dfs_path_buf)) : root_path_len;
     bool root_tm_cand = ctx->opts->check_tm_xattr &&
                         ((item->depth > 0u && dw_is_tm_xattr_candidate(base0, base0_len)) ||
-                         (item->depth == 0u && shallow != NULL));
+                         (item->depth == 0u && relist != NULL));
 
     DwError result =
-        dw_scan_open_dir_bulk(ctx, scratch, 0u, local_fd_stack_max, root_tm_cand, shallow);
+        dw_scan_open_dir_bulk(ctx, scratch, 0u, local_fd_stack_max, root_tm_cand, relist);
     f0->child_end = scratch->local_children_len;
     if (result != DW_OK || f0->child_end == f0->child_start) {
         goto cleanup;

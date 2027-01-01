@@ -249,51 +249,109 @@ void dw_tree_clear_flags(DwTree *tree, DwNodeId node_id, uint32_t clear_flags);
 /*
  * Thread-safe. Refresh timestamps and non-structural flags on an existing
  * surviving directory node during an incremental shallow directory rescan.
+ * out_changed, which may be NULL, tells whether anything was different.
  */
 DwError dw_tree_update_dir_meta(DwTree *tree,
                                 DwNodeId node_id,
                                 int64_t birthtime,
                                 int64_t mtime,
                                 uint32_t set_flags,
-                                uint32_t clear_flags);
+                                uint32_t clear_flags,
+                                bool *out_changed);
 
-/* Batch entry for linear-time sorted merge into DW_SIDE_PRIVATE. */
-typedef struct DwFilePrivateUpdate {
+/* ============================================================================
+ * Patching A Saved Tree
+ * ============================================================================
+ *
+ * The incremental rescan (scan_cache.c) loads a saved tree, adds what changed and
+ * removes what is gone. It owns the tree exclusively while it calls these.
+ */
+
+static inline size_t dw_bit_words(uint32_t count) {
+    return ((size_t)count + 63u) / 64u;
+}
+
+static inline bool dw_bit_get(const uint64_t *bits, uint32_t i) {
+    return ((bits[i >> 6] >> (i & 63u)) & 1u) != 0u;
+}
+
+static inline void dw_bit_set(uint64_t *bits, uint32_t i) {
+    bits[i >> 6] |= (uint64_t)1u << (i & 63u);
+}
+
+static inline void dw_bit_clear(uint64_t *bits, uint32_t i) {
+    bits[i >> 6] &= ~((uint64_t)1u << (i & 63u));
+}
+
+/*
+ * Drop every node and allocate zeroed storage for exactly this many, for a loader that
+ * fills the blocks itself.
+ */
+DwError dw_tree_alloc_shape(DwTree *tree, uint32_t nodes, uint32_t dirs, uint32_t name_blocks, uint32_t name_used);
+
+/* Allocate the mtime column of one node block for a loader. */
+uint32_t *dw_tree_alloc_mtime_block(DwTree *tree, uint32_t block);
+
+/* Index the loaded names, so that new nodes reuse them and dw_tree_find_child() works. */
+DwError dw_tree_index_names(DwTree *tree);
+
+/* Drop names that no node uses any more. Invalidates the index. */
+DwError dw_tree_compact_names(DwTree *tree);
+
+/*
+ * Child of dir with exactly this name, or DW_NODE_NONE. Skips nodes in dead, which may be
+ * NULL. Needs dw_tree_index_names() and dw_tree_link_children().
+ */
+DwNodeId dw_tree_find_child(const DwTree *tree, DwNodeId dir, const char *name, size_t len, const uint64_t *dead);
+
+/*
+ * Rebuild every child list from the parent IDs. Lists are in no particular order until
+ * dw_tree_rollup() sorts them.
+ */
+void dw_tree_link_children(DwTree *tree);
+
+/* New sizes, times and flags of one file. */
+typedef struct DwFileUpdate {
     DwNodeId node_id;
-    uint32_t ordinal; /* Secondary sort key: deterministic last-update-wins across qsort */
+    uint32_t flags_clear;
+    uint32_t flags_set;
+    uint64_t alloc_size;
+    uint64_t logical_size;
     uint64_t private_size;
-    uint32_t set_flags;
-    uint32_t clear_flags;
-} DwFilePrivateUpdate;
+    int64_t birthtime;
+    int64_t mtime;
+} DwFileUpdate;
+
+/* Apply at most one update per file. Sorts the array by node. */
+DwError dw_tree_update_files(DwTree *tree, DwFileUpdate *updates, uint32_t count);
 
 /*
- * Thread-safe. Apply many private_size and flag updates in a single O(N + M)
- * sorted linear merge against DW_SIDE_PRIVATE (avoids quadratic memmove).
+ * Nodes that stay before each word of dead, which has one bit per node. rank holds
+ * dw_bit_words(count) entries. Returns how many nodes stay in total.
  */
-DwError dw_tree_apply_file_private_batch(DwTree *tree,
-                                         DwFilePrivateUpdate *updates,
-                                         uint32_t count);
+uint32_t dw_live_rank_build(const uint64_t *dead, uint32_t count, uint32_t *rank);
+
+/* ID of a node that stays, once the dead ones before it are gone. */
+static inline DwNodeId dw_live_rank(const uint64_t *dead, const uint32_t *rank, DwNodeId id) {
+#if defined(__GNUC__) || defined(__clang__)
+    const uint64_t before = ~dead[id >> 6] & (((uint64_t)1u << (id & 63u)) - 1u);
+    return rank[id >> 6] + (uint32_t)__builtin_popcountll(before);
+#else
+    uint32_t n = rank[id >> 6];
+    for (uint32_t i = id & ~63u; i < id; ++i) {
+        n += dw_bit_get(dead, i) ? 0u : 1u;
+    }
+    return n;
+#endif
+}
 
 /*
- * Bulk-load pre-interned name blocks into a freshly reset tree (count == 1)
- * so cached name_ref handles remain valid with zero string hashing.
- * Caller holds tree->lock or owns tree exclusively.
+ * Remove the dead nodes and renumber the others without changing their order. Everything
+ * below a dead folder must be dead too. dir_moved is called for each remaining folder in
+ * order with its old and new index. dw_tree_link_children() and dw_tree_rollup() must follow.
  */
-DwError dw_tree_adopt_name_blocks(DwTree *tree,
-                                  uint32_t block_count,
-                                  uint32_t last_block_used,
-                                  const uint8_t *flat_bytes,
-                                  size_t total_bytes);
-
-/*
- * Append a node using a pre-validated name_ref already stored in tree->name_blocks
- * (caller holds tree->lock or owns tree exclusively). Keeps side columns sorted.
- */
-DwError dw_tree_append_preinterned(DwTree *tree,
-                                   DwNodeId parent_id,
-                                   uint32_t name_ref,
-                                   const DwNodeInput *input,
-                                   DwNodeId *out_id);
+DwError dw_tree_compact(DwTree *tree, const uint64_t *dead, const uint32_t *rank,
+                        void (*dir_moved)(void *ctx, uint32_t from, uint32_t to), void *ctx);
 
 /* ============================================================================
  * Node Accessors
@@ -665,7 +723,10 @@ bool dw_dedup_insert_if_absent(DwDedupTable *table,
                                uint64_t key_lo,
                                DwError *out_err);
 
-/* Same as dw_dedup_insert_if_absent, and stores tag (0..15) with a newly inserted key. */
+/* Added to the stored tag once a key was inserted a second time. */
+#define DW_DEDUP_AGAIN 8u
+
+/* Same as dw_dedup_insert_if_absent, and stores tag (0..7) with a newly inserted key. */
 bool dw_dedup_insert_tagged(DwDedupTable *table,
                             uint64_t key_hi,
                             uint64_t key_lo,

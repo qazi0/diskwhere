@@ -11,212 +11,145 @@ extern "C" {
 
 /*
  * ============================================================================
- * DiskWhere Local Scan Cache And macOS FSEvents Incremental Rescan Engine
+ * Saved Scans And Incremental Rescans (macOS)
  * ============================================================================
  *
- * Persists a compact LZ4-compressed binary snapshot of the scanned DwTree
- * alongside each directory's inode, shared hardlink/clone/partial-clone ledger,
- * volume FSEvents UUID, APFS snapshot identity fingerprint, and pre-scan
- * FSEventStreamEventId.
+ * A finished scan is saved as compressed tree blocks together with the inode of every
+ * folder, a list of the files that share storage, and the FSEvents position before the
+ * scan. The next scan of the same folder loads it, lists only the folders that FSEvents
+ * reports as changed, and replaces their part of the tree.
  *
- * On Linux and Windows: clean no-op stubs (always runs normal full scan).
+ * On Linux and Windows these are stubs and every scan is a full one.
  */
 
 #define DW_SHARED_KIND_HARDLINK 1u
-#define DW_SHARED_KIND_CLONE    2u
-#define DW_SHARED_KIND_PARTIAL  3u
+#define DW_SHARED_KIND_CLONE    2u /* Shares all of its blocks */
+#define DW_SHARED_KIND_PARTIAL  3u /* A clone that was changed since */
 
-/* Compact 56-byte shared-file ledger record (hardlinks, full clones, partial clones). */
+/*
+ * A file that shares storage with others. A hard-linked clone has two of these, one right
+ * after the other.
+ */
 typedef struct DwCacheSharedRef {
-    uint64_t key_lo;        /* Inode (hardlink) or clone_id (full/partial APFS clone) */
-    uint64_t file_id;       /* File inode (identifies pre-existing clone members across rescans) */
-    uint64_t raw_alloc;     /* Pre-dedup physical allocated bytes */
-    uint64_t logical_size;  /* Logical file size (detects hardlink growth via dirty twin) */
-    DwNodeId node_id;       /* Node ID in DwTree */
-    uint32_t dev_id;        /* Device ID */
-    uint32_t link_count;    /* Live st_nlink for hardlinks (0 for clones) */
-    uint32_t acquired_time; /* max(birthtime, mtime) clamped u32 */
-    uint8_t kind;           /* DW_SHARED_KIND_HARDLINK / CLONE / PARTIAL */
-    uint8_t clone_tag;      /* Sparse/purgeable tag from first clone */
-    uint8_t from_worker;    /* 0 = copied from cache, 1 = scanned live in Step 3 */
-    uint8_t pad[5];
+    uint64_t key;     /* Inode of a hard link, clone ID of the others */
+    uint64_t alloc;   /* Physical bytes before deduplication */
+    DwNodeId node_id;
+    uint16_t nlink;   /* Links of a hard-linked file, in and outside the scanned folder */
+    uint8_t kind;     /* DW_SHARED_KIND_*, or 0 once the entry is obsolete */
+    uint8_t external; /* Something outside the scanned folder shares it, so it can change unnoticed */
 } DwCacheSharedRef;
 
-/* Transient side metadata recorded during a scan so DwNode stays 28 bytes. */
+/* What a scan collects for the saved copy next to the tree. */
 typedef struct DwScanCacheRecorder DwScanCacheRecorder;
 
-/* Surviving child directory entry inside a SHALLOW dirty directory. */
-typedef struct DwShallowSurvivedChild {
-    const char *name;     /* Points into shallow pool owned by DwShallowDirTable */
-    uint64_t file_id;     /* Expected inode on disk */
-    DwNodeId new_node_id; /* Already-created DwNodeId in the target DwTree */
-    uint16_t name_len;
-    uint16_t pad;
-    DW_ATOMIC_U32 observed; /* Set to 1 by worker when entry is re-observed live */
-} DwShallowSurvivedChild;
+/* An incremental rescan in progress. */
+typedef struct DwRescan DwRescan;
 
-typedef struct DwShallowDirInfo {
-    DwShallowSurvivedChild *children;
-    uint32_t child_count;
-} DwShallowDirInfo;
+/* A changed folder whose known child folders stay unless they are missing in its new listing. */
+typedef struct DwRelist DwRelist;
 
-typedef struct DwShallowDirTable DwShallowDirTable;
-
-/* Surviving kept shared/partial ref that requires post-worker reconciliation. */
-typedef struct DwPromotedRef {
-    uint64_t key_lo;
-    uint64_t expected_alloc;
-    uint64_t expected_logical;
-    uint64_t expected_clone_id; /* Expected APFS clone_id if node also belongs to a full clone group */
-    DwNodeId new_node_id;
-    uint32_t dev_id;
-    uint32_t expected_acq_time;
-    uint8_t kind;
-    uint8_t shrink_validate;   /* Non-zero: shrinking/external hardlink group (verify live stat) */
-    uint8_t expect_full_clone; /* Non-zero: node also has a full-clone ref with expected_clone_id */
-    uint8_t pad;
-} DwPromotedRef;
-
-/* Pre-existing clone/partial member inside a dirty directory from the prior cache. */
-typedef struct DwPrevCloneKey {
-    uint64_t file_id;
-    uint64_t clone_id;
-    uint32_t dev_id;
-    uint32_t pad;
-} DwPrevCloneKey;
-
-typedef struct DwIncrementalState {
-    DwShallowDirTable *shallow_table;
-    DwPromotedRef *promoted;
-    uint32_t promoted_count;
-    uint32_t promoted_cap;
-    DwPrevCloneKey *prev_dirty_clones;
-    uint32_t prev_dirty_clone_count;
-    uint32_t prev_dirty_clone_cap;
-    uint64_t new_event_id;
-    uint64_t base_name_bytes;
+/* A saved scan only replaces a new one when all of this is the same. */
+typedef struct DwScanCacheIdentity {
+    const char *logical_root;
+    const char *physical_root;
+    const DwScanOptions *opts;
+    const DwVolumeStats *volume;
+    uint64_t root_dev;
+    uint64_t root_file_id;
+    uint64_t snapshot_fingerprint;
+    uint32_t snapshot_count;
     uint8_t fsevents_uuid[16];
     bool has_fsevents_uuid;
-    bool used_incremental;
-    bool skip_cache_save;
-    bool partial_group_touched;
-    bool root_identity_changed;
-    uint16_t next_gen;
-    uint64_t cached_dirs_reused;
-    uint64_t dirty_dirs_rescanned;
-    uint64_t cached_files_reused;
-    uint64_t cached_bytes_reused;
-    uint64_t cached_eperm_reused;
-    uint64_t cached_dataless_reused;
-    uint64_t cached_hardlinks_deduped;
-    uint64_t cached_clones_deduped;
-    uint64_t cached_hardlink_saved;
-    uint64_t cached_clone_saved;
-} DwIncrementalState;
+    bool fda_granted;
+    bool snapshots_probed;
+} DwScanCacheIdentity;
 
-/* Thread-safe recorder lifecycle (allocated only when saving/using cache on macOS). */
-DwScanCacheRecorder *dw_cache_recorder_create(void);
+/* Totals that are not part of the tree. */
+typedef struct DwSharingTotals {
+    uint64_t files;
+    uint64_t dirs;
+    uint64_t hardlinks_deduped;
+    uint64_t clones_deduped;
+    uint64_t hardlink_saved_bytes;
+    uint64_t clone_saved_bytes;
+    uint64_t dataless;
+    uint64_t denied_dirs;
+} DwSharingTotals;
+
+DwScanCacheRecorder *dw_cache_recorder_create(uint64_t root_file_id);
 void dw_cache_recorder_destroy(DwScanCacheRecorder *rec);
 bool dw_cache_recorder_has_failed(const DwScanCacheRecorder *rec);
 void dw_cache_recorder_mark_failed(DwScanCacheRecorder *rec);
-DwError dw_cache_recorder_set_dir_ino(DwScanCacheRecorder *rec,
-                                      uint32_t dir_idx,
-                                      uint64_t file_id);
-DwError dw_cache_recorder_add_batch_meta(DwScanCacheRecorder *rec,
-                                         const uint32_t *dir_indices,
-                                         const uint64_t *dir_file_ids,
-                                         uint32_t dir_count,
-                                         const DwCacheSharedRef *shared_refs,
-                                         uint32_t shared_count);
 
-/* Shallow skip table lookup (read-only structure, atomic observed mark during workers). */
-DwShallowDirInfo *dw_shallow_table_get_mut(DwShallowDirTable *table, uint32_t idx);
-bool dw_shallow_match_and_mark_observed(DwShallowDirInfo *info,
-                                        const char *name,
-                                        size_t name_len,
-                                        uint64_t file_id,
-                                        DwNodeId *out_new_id);
-void dw_shallow_table_destroy(DwShallowDirTable *table);
+/* Thread-safe. The refs of one file must be next to each other. Any error makes the recorder fail. */
+DwError dw_cache_recorder_add(DwScanCacheRecorder *rec,
+                              const uint32_t *dir_indices,
+                              const uint64_t *dir_file_ids,
+                              uint32_t dir_count,
+                              const DwCacheSharedRef *refs,
+                              uint32_t ref_count);
 
-void dw_incremental_state_destroy(DwIncrementalState *st);
+/*
+ * After a full scan, mark the files whose partner was not found. clone_dedup must still
+ * hold the keys of that scan.
+ */
+void dw_cache_recorder_mark_external(DwScanCacheRecorder *rec, const DwTree *tree, uint64_t dev, DwDedupTable *clone_dedup);
 
-/* Query current macOS FSEvents event ID and volume UUID before scanning starts. */
+DwRelist *dw_rescan_relist(DwRescan *rescan, uint32_t idx);
+
+/* The folder could be opened and is still the same one. Without this its old contents go. */
+void dw_relist_mark_opened(DwRelist *relist);
+
+/* A child folder in the new listing. Returns true and its node when it is known already. */
+bool dw_relist_match(DwRelist *relist, const char *name, size_t name_len, uint64_t file_id, DwNodeId *out_node);
+
+/* Newest FSEvents position, and the ID of the history it belongs to. */
 uint64_t dw_scan_cache_current_event_id(void);
 bool dw_scan_cache_volume_uuid(uint64_t root_dev, uint8_t out_uuid[16]);
 bool dw_scan_cache_root_matches(const char *physical_root, uint64_t root_dev, uint64_t root_file_id);
 
 /*
- * Resolve the active cache directory path without creating it on disk, and
- * identify DiskWhere's own internal cache artifacts inside that directory so
- * cold and incremental scans exclude them identically (P1-28).
+ * Resolve the cache directory without creating it, and recognize DiskWhere's own files in
+ * it, which every scan leaves out.
  */
 bool dw_scan_cache_resolve_dir_path(const DwScanOptions *opts, char *out_dir, size_t out_cap);
 bool dw_scan_cache_is_internal_artifact(const char *name, size_t name_len);
 
 /*
- * Attempt an FSEvents-driven incremental rescan into a freshly reset DwTree.
- * Returns DW_OK with out_state->used_incremental == true on incremental plan,
- * DW_OK with used_incremental == false on fallback/cache miss, or DW_ERR_CANCELLED.
+ * Load the saved scan into tree and queue its changed folders. *out_rescan stays NULL when
+ * there is nothing usable; tree and rec then need a reset before a full scan.
  */
-DwError dw_scan_cache_prepare_incremental(const char *logical_root,
-                                          const char *physical_root,
-                                          const DwScanOptions *opts,
-                                          uint64_t root_dev,
-                                          uint64_t root_file_id,
-                                          const DwVolumeStats *live_volume,
-                                          bool live_fda,
-                                          bool live_snapshots_probed,
-                                          uint32_t live_snapshot_count,
-                                          uint64_t live_snapshot_fingerprint,
-                                          uint32_t effective_max_depth,
-                                          DwTree *tree,
-                                          DwWorkQueue *wq,
-                                          DW_ATOMIC_U32 *queued_dirs,
-                                          DwDedupTable *hardlink_dedup,
-                                          DwDedupTable *clone_dedup,
-                                          DwScanCacheRecorder *recorder,
-                                          const DW_ATOMIC_U32 *cancel_requested,
-                                          DwIncrementalState *out_state);
+DwError dw_rescan_begin(const DwScanCacheIdentity *id,
+                        const DwNodeInput *root,
+                        DwTree *tree,
+                        DwWorkQueue *wq,
+                        DW_ATOMIC_U32 *queued_dirs,
+                        DwScanCacheRecorder *rec,
+                        const DW_ATOMIC_U32 *cancel_requested,
+                        DwRescan **out_rescan);
 
 /*
- * Post-worker verification & reconciliation pass for incremental rescans:
- * - Verifies every survived child in shallow_table was re-observed live (no ghosts).
- * - Verifies root (dev, ino) still matches (no root replacement mid-scan).
- * - Detects unreconcilable cross-directory new hardlinks/clones or hardlink size edits.
- * - Refreshes private_size on sole-survivor clones/hardlinks and touched partial clones
- *   using a single O(N + M) sorted merge into DW_SIDE_PRIVATE.
- * Returns DW_OK if reconciled, DW_ERR_CANCELLED if cancelled, or DW_ERR_BUSY when
- * the caller must discard the incremental result and restart with a clean full scan.
+ * After the workers are done, remove what is gone and settle which copy of a shared file
+ * counts. meta_changed tells that a folder got new times or flags. Returns DW_ERR_BUSY when
+ * only a full scan gives the right totals.
  */
-DwError dw_scan_cache_reconcile_post_scan(DwTree *tree,
-                                          const char *physical_root,
-                                          uint64_t root_dev,
-                                          uint64_t root_file_id,
-                                          bool worker_invalidated,
-                                          DwScanCacheRecorder *recorder,
-                                          const DwIncrementalState *inc_state,
-                                          const DW_ATOMIC_U32 *cancel_requested);
+DwError dw_rescan_finish(DwRescan *rescan, bool meta_changed, const DW_ATOMIC_U32 *cancel_requested);
+
+void dw_rescan_totals(const DwTree *tree, DwScanCacheRecorder *rec, DwSharingTotals *out);
+uint64_t dw_rescan_reused_dirs(const DwRescan *rescan);
+uint64_t dw_rescan_relisted_dirs(const DwRescan *rescan);
+void dw_rescan_destroy(DwRescan *rescan);
 
 /*
- * Atomically persist the finished DwTree + recorder metadata to the local cache
- * directory as an LZ4-chunked checksummed binary file with flock-serialized LRU
- * eviction. Sorts recorder->shared_refs in place to avoid duplicate peak RAM.
+ * Save a finished scan, replacing the file atomically. rescan is NULL after a full scan,
+ * which started at event_id and took full_seconds.
  */
-DwError dw_scan_cache_save(const char *logical_root,
-                           const char *physical_root,
-                           const DwScanOptions *opts,
-                           uint64_t root_dev,
-                           uint64_t root_file_id,
-                           uint64_t fsevents_id,
-                           const uint8_t fsevents_uuid[16],
-                           bool has_fsevents_uuid,
-                           bool snapshots_probed,
-                           uint64_t snapshot_fingerprint,
-                           uint16_t incremental_gen,
-                           uint64_t base_name_bytes,
+DwError dw_scan_cache_save(const DwScanCacheIdentity *id,
+                           uint64_t event_id,
+                           double full_seconds,
                            const DwTree *tree,
-                           DwScanCacheRecorder *recorder,
-                           const DwScanProgress *progress,
+                           DwScanCacheRecorder *rec,
+                           const DwRescan *rescan,
                            const DW_ATOMIC_U32 *cancel_requested);
 
 #ifdef __cplusplus

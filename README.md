@@ -6,7 +6,7 @@ Fast, pure C (~7 MB) visual disk space analyzer built for modern dev machines an
 
 ## Install
 
-Download `DiskWhere-v1.1.2-macos-arm64.zip` from [GitHub Releases](https://github.com/qazi0/diskwhere/releases), drag `DiskWhere.app` to `/Applications`, and clear Gatekeeper quarantine once:
+Download `DiskWhere-v1.1.3-macos-arm64.zip` from [GitHub Releases](https://github.com/qazi0/diskwhere/releases), drag `DiskWhere.app` to `/Applications`, and clear Gatekeeper quarantine once:
 
 ```sh
 xattr -cr /Applications/DiskWhere.app

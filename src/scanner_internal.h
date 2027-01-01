@@ -12,7 +12,7 @@ typedef struct DwScannerBackendState {
     uint64_t cache_dir_ino;
     DW_ATOMIC_U32 use_cmnext;
     DW_ATOMIC_U32 queued_dirs;
-    DW_ATOMIC_U32 incremental_invalidated;
+    DW_ATOMIC_U32 meta_changed; /* A known folder got new times or flags */
     DW_ATOMIC_U32 incomplete_read;
     uint32_t worker_count;
     uint32_t nofile_cur;
@@ -37,7 +37,7 @@ typedef struct DwScannerWorkerCtx {
     DW_ATOMIC_U64 *hardlink_dedup_saved_bytes;
     DW_ATOMIC_U32 *fatal_error;
     DwScanCacheRecorder *cache_recorder;
-    DwShallowDirTable *shallow_table;
+    DwRescan *rescan; /* NULL during a full scan */
     uint32_t effective_max_depth;
 } DwScannerWorkerCtx;
 

@@ -260,6 +260,7 @@ fi
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
     echo "==> 7. macOS FSEvents incremental scan parity (26 scenarios)"
+    export DW_CACHE_HISTORY_SECONDS=10
     INC_DIR="${TMP_ROOT}/inc_fixture"
     INC_CACHE="${TMP_ROOT}/inc_cache"
     mkdir -p "${INC_DIR}/a/deep" "${INC_DIR}/b" "${INC_DIR}/c" "${INC_DIR}/empty_clean" "${INC_DIR}/Foo" "${INC_DIR}/rep_dir" "${INC_CACHE}"
@@ -268,8 +269,6 @@ import fcntl, json, os, shutil, struct, subprocess, sys, time
 
 bin_path, root, cache_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 DW_FLAG_HIDDEN = 1 << 16
-DW_HDR_SIZE = 256
-DW_HDR_GEN_OFF = 208
 
 def run_json(extra=None):
     cmd = [bin_path, "scan", root, "--json", "--cache-dir", cache_dir] + (extra or [])
@@ -288,11 +287,6 @@ def single_cache_path():
     caches = [os.path.join(cache_dir, f) for f in os.listdir(cache_dir) if f.endswith(".dwcache")]
     assert len(caches) == 1, caches
     return caches[0]
-
-def read_cache_gen(path):
-    data = open(path, "rb").read(DW_HDR_SIZE)
-    assert len(data) == DW_HDR_SIZE, len(data)
-    return struct.unpack_from("<H", data, DW_HDR_GEN_OFF)[0]
 
 def assert_parity(label, inc_j, expect_inc=None):
     full_j = run_json(["--no-cache"])
@@ -345,10 +339,10 @@ os.link(os.path.join(root, "a", "hlgd1.bin"), os.path.join(root, "b", "hlgd2.bin
 write_file(os.path.join(root, "Foo", "inside.bin"), 32768, b"f")
 write_file(os.path.join(root, "rep_dir", "old.bin"), 32768, b"r")
 
-# 1) Cold scan populates cache at gen 0
+# 1) Cold scan saves a cache
 cold = run_json()
 assert_parity("cold", cold, expect_inc=False)
-assert read_cache_gen(single_cache_path()) == 0
+single_cache_path()
 
 # 2) Repeat scan uses cache incrementally (empty_clean has no writes so it is always reused)
 repeat = run_json()
@@ -431,22 +425,13 @@ nohid_j = run_json()
 assert_parity("dir_flag_restore", nohid_j)
 assert (top_by_name(nohid_j)["b"]["flags"] & DW_FLAG_HIDDEN) == 0, top_by_name(nohid_j)["b"]
 
-# 14) Generation-16 compaction rollover: verify persisted header resets to gen 0
-assert_parity("gen_baseline", run_json(["--full-scan"]), expect_inc=False)
-assert read_cache_gen(single_cache_path()) == 0
-saw_gen16 = False
-saw_reset0 = False
+# 14) Many rescans in a row, each with a new file name, stay incremental and exact
+assert_parity("repeated_baseline", run_json(["--full-scan"]), expect_inc=False)
 for step in range(18):
-    write_file(os.path.join(root, "a", "deep", "gen.bin"), 4096 + step * 4096, b"m")
-    g = run_json()
-    assert_parity(f"gen_{step}", g, expect_inc=True)
-    cur_gen = read_cache_gen(single_cache_path())
-    if cur_gen == 16:
-        saw_gen16 = True
-    elif saw_gen16 and cur_gen == 0:
-        saw_reset0 = True
-assert saw_gen16 and saw_reset0, f"Expected gen 16 -> 0 compaction rollover (saw_gen16={saw_gen16}, saw_reset0={saw_reset0})"
-assert_parity("post_compaction_repeat", run_json(), expect_inc=True)
+    write_file(os.path.join(root, "a", "deep", f"gen{step}.bin"), 4096 + step * 4096, b"m")
+    if step > 2:
+        os.unlink(os.path.join(root, "a", "deep", f"gen{step - 3}.bin"))
+    assert_parity(f"repeated_{step}", run_json(), expect_inc=True)
 
 # 15) Corrupt header (offset 64 inside 256-byte header) -> explicit fallback -> recovered
 cpath = single_cache_path()
@@ -597,7 +582,7 @@ finally:
 low_cache = os.path.join(os.path.dirname(root), "low_budget_cache")
 os.makedirs(low_cache, exist_ok=True)
 low_env = dict(os.environ)
-low_env["DW_CACHE_MEM_BUDGET_BYTES"] = "4096"
+low_env["DW_CACHE_MEM_BUDGET_BYTES"] = "512"
 r_low_cold = subprocess.run([bin_path, "scan", root, "--json", "--cache-dir", low_cache],
                             capture_output=True, text=True, check=True, env=low_env)
 j_low_cold = json.loads(r_low_cold.stdout)
@@ -661,6 +646,11 @@ assert summary(t2) == summary(t2_full)
 
 print("macOS FSEvents incremental scan checks OK (26 scenarios verified)")
 PY
+
+    if [[ -x "$(dirname "${BIN}")/test_rescan" ]]; then
+        echo "==> 7b. Random changes: incremental rescan against a fresh scan"
+        "$(dirname "${BIN}")/test_rescan" 12 12
+    fi
 
     # The injected library cannot be loaded ahead of a sanitizer runtime.
     if otool -L "${BIN}" | grep -q 'libclang_rt'; then
