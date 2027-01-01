@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/event.h>
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/resource.h>
@@ -172,6 +173,7 @@ typedef struct DwScannerWorkerScratch {
 
 #define DW_OPEN_WATCH_MAX 64u
 #define DW_OPEN_PATIENCE_NS 40000000ULL
+#define DW_OPEN_TICK_NS     10000000
 #define DW_OPEN_MAX_TRIES 8u
 
 typedef struct DwOpenWatch {
@@ -182,12 +184,10 @@ typedef struct DwOpenWatch {
 
 static struct {
     pthread_mutex_t lock;
-    pthread_cond_t stop;
     DwOpenWatch slots[DW_OPEN_WATCH_MAX];
     uint32_t used;
-    pthread_t dog;
     bool dog_running;
-} g_open_watch = { .lock = PTHREAD_MUTEX_INITIALIZER, .stop = PTHREAD_COND_INITIALIZER };
+} g_open_watch = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 static void dw_open_nudge_handler(int sig) {
     (void)sig;
@@ -195,22 +195,36 @@ static void dw_open_nudge_handler(int sig) {
 
 static void *dw_open_watchdog_main(void *arg) {
     (void)arg;
+    /*
+     * An ordinary 10 ms wait may be put off for seconds to save power, until long after the
+     * stalled open has given up. A critical timer is not.
+     */
+    const int kq = kqueue();
+    struct kevent tick;
+    EV_SET(&tick, 1u, EVFILT_TIMER, EV_ADD, NOTE_NSECONDS | NOTE_CRITICAL, DW_OPEN_TICK_NS, NULL);
+    const bool critical = kq >= 0 && kevent(kq, &tick, 1, NULL, 0, NULL) == 0;
     (void)pthread_mutex_lock(&g_open_watch.lock);
     while (g_open_watch.used > 0u) {
-        struct timespec tick = { 0, 10000000L };
-        (void)pthread_cond_timedwait_relative_np(&g_open_watch.stop, &g_open_watch.lock, &tick);
-        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        (void)pthread_mutex_unlock(&g_open_watch.lock);
+        if (!critical || kevent(kq, NULL, 0, &tick, 1, NULL) < 0) {
+            const struct timespec pause = { 0, DW_OPEN_TICK_NS };
+            (void)nanosleep(&pause, NULL);
+        }
+        (void)pthread_mutex_lock(&g_open_watch.lock);
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         for (uint32_t i = 0u; i < DW_OPEN_WATCH_MAX; i++) {
             DwOpenWatch *w = &g_open_watch.slots[i];
-            uint64_t due = atomic_load_explicit(&w->nudge_at, memory_order_relaxed);
+            const uint64_t due = atomic_load_explicit(&w->nudge_at, memory_order_relaxed);
             if (w->in_use && due != 0u && now >= due) {
                 (void)pthread_kill(w->thread, SIGURG);
             }
         }
     }
     g_open_watch.dog_running = false;
-    (void)pthread_cond_broadcast(&g_open_watch.stop);
     (void)pthread_mutex_unlock(&g_open_watch.lock);
+    if (kq >= 0) {
+        (void)close(kq);
+    }
     return NULL;
 }
 
@@ -252,10 +266,10 @@ static DwOpenWatch *dw_open_watch_register(void) {
         mine->thread = pthread_self();
         mine->in_use = true;
         g_open_watch.used++;
-        if (!g_open_watch.dog_running &&
-            pthread_create(&g_open_watch.dog, NULL, dw_open_watchdog_main, NULL) == 0) {
+        pthread_t dog;
+        if (!g_open_watch.dog_running && pthread_create(&dog, NULL, dw_open_watchdog_main, NULL) == 0) {
             g_open_watch.dog_running = true;
-            (void)pthread_detach(g_open_watch.dog);
+            (void)pthread_detach(dog);
         }
     }
     (void)pthread_mutex_unlock(&g_open_watch.lock);
@@ -268,9 +282,7 @@ static void dw_open_watch_unregister(DwOpenWatch *w) {
     }
     (void)pthread_mutex_lock(&g_open_watch.lock);
     w->in_use = false;
-    if (--g_open_watch.used == 0u) {
-        (void)pthread_cond_broadcast(&g_open_watch.stop);
-    }
+    g_open_watch.used--;
     (void)pthread_mutex_unlock(&g_open_watch.lock);
 }
 
