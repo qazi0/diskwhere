@@ -208,7 +208,10 @@ static bool dw_join_child_path(const char *parent_path,
 }
 
 static bool dw_verify_cachedir_tag(int dirfd, const char *name) {
-    int fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = -1;
+    do {
+        fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         return false;
     }
@@ -545,7 +548,10 @@ static bool dw_probe_apfs_snapshots(const char *mount_point,
         return false;
     }
 
-    int mfd = open(mount_point, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int mfd = -1;
+    do {
+        mfd = open(mount_point, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (mfd < 0 && errno == EINTR);
     if (mfd >= 0) {
         struct attrlist sal;
         memset(&sal, 0, sizeof(sal));
@@ -732,7 +738,11 @@ static bool dw_query_single_cmnext(int dirfd,
                                    const char *name,
                                    size_t name_len,
                                    attrgroup_t attr,
-                                   uint64_t *out_value) {
+                                   uint64_t *out_value,
+                                   int *out_errno) {
+    if (out_errno != NULL) {
+        *out_errno = 0;
+    }
     if (name == NULL || name_len == 0u || name_len >= DW_NAME_MAX) {
         return false;
     }
@@ -747,8 +757,15 @@ static bool dw_query_single_cmnext(int dirfd,
     al.forkattr = attr;
 
     uint8_t buf[64];
-    if (getattrlistat(dirfd, name_cstr, &al, buf, sizeof(buf),
-                      FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED) != 0) {
+    int rc = -1;
+    do {
+        rc = getattrlistat(dirfd, name_cstr, &al, buf, sizeof(buf),
+                           FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        if (out_errno != NULL) {
+            *out_errno = errno;
+        }
         return false;
     }
     uint32_t len = 0u;
@@ -772,9 +789,10 @@ static uint64_t dw_query_single_private_size(int dirfd,
                                              const char *name,
                                              size_t name_len,
                                              uint64_t fallback_alloc,
-                                             bool *out_ok) {
+                                             bool *out_ok,
+                                             int *out_errno) {
     uint64_t raw = 0u;
-    if (!dw_query_single_cmnext(dirfd, name, name_len, ATTR_CMNEXT_PRIVATESIZE, &raw)) {
+    if (!dw_query_single_cmnext(dirfd, name, name_len, ATTR_CMNEXT_PRIVATESIZE, &raw, out_errno)) {
         if (out_ok != NULL) {
             *out_ok = false;
         }
@@ -793,11 +811,18 @@ static bool dw_probe_child_tm_excluded(int parent_fd, const char *name, size_t n
     char name_cstr[DW_NAME_MAX];
     memcpy(name_cstr, name, name_len);
     name_cstr[name_len] = '\0';
-    int cfd = openat(parent_fd, name_cstr, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int cfd = -1;
+    do {
+        cfd = openat(parent_fd, name_cstr, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (cfd < 0 && errno == EINTR);
     if (cfd < 0) {
         return false;
     }
-    bool excluded = (fgetxattr(cfd, DW_TM_EXCLUDE_XATTR, NULL, 0u, 0u, 0) >= 0);
+    ssize_t xrc = -1;
+    do {
+        xrc = fgetxattr(cfd, DW_TM_EXCLUDE_XATTR, NULL, 0u, 0u, 0);
+    } while (xrc < 0 && errno == EINTR);
+    bool excluded = (xrc >= 0);
     (void)close(cfd);
     return excluded;
 }
@@ -1259,6 +1284,9 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
         errno = 0;
         de = readdir(dp);
         if (de == NULL) {
+            if (errno == EINTR) {
+                continue;
+            }
             if (errno != 0) {
                 dw_atomic_add_u64(&ctx->progress->errors_other, 1u);
                 dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
@@ -1278,8 +1306,15 @@ static DwError dw_scan_dir_readdir_fallback(DwScannerWorkerCtx *ctx,
         }
 
         struct stat st;
-        if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int st_rc = -1;
+        do {
+            st_rc = fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW);
+        } while (st_rc != 0 && errno == EINTR);
+        if (st_rc != 0) {
             int e = errno;
+            if (e == ENOENT) {
+                continue;
+            }
             dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
             if (e == EPERM || e == EACCES) {
                 dw_atomic_add_u64(&ctx->progress->errors_eperm, 1u);
@@ -1762,6 +1797,10 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
             }
 
             if (entry_err != 0u) {
+                if (entry_err == ENOENT) {
+                    /* File vanished concurrently after pre-scan FSEvent watermark. */
+                    continue;
+                }
                 dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
                 if (entry_err == EPERM || entry_err == EACCES) {
                     batch_eperm++;
@@ -1949,9 +1988,14 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                                 ((tag & DW_CLONE_TAG_PURGEABLE) != 0u ? EF_IS_PURGEABLE : 0);
                     has_ext_flags = true;
                 } else {
+                    int cm_err = 0;
                     has_ext_flags = dw_query_single_cmnext(dirfd, name_ptr, name_len,
-                                                           ATTR_CMNEXT_EXT_FLAGS, &ext_flags);
+                                                           ATTR_CMNEXT_EXT_FLAGS, &ext_flags, &cm_err);
                     if (!has_ext_flags) {
+                        if (cm_err == ENOENT) {
+                            /* Entry vanished concurrently after pre-scan FSEvent watermark. */
+                            continue;
+                        }
                         dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
                     }
                 }
@@ -2151,9 +2195,14 @@ static DwError dw_scan_open_dir_bulk(DwScannerWorkerCtx *ctx,
                     private_bytes = 0u;
                 } else if (is_reg && has_ext_flags && (ext_flags & EF_MAY_SHARE_BLOCKS) != 0u) {
                     bool priv_ok = true;
+                    int priv_err = 0;
                     private_bytes =
-                        dw_query_single_private_size(dirfd, name_ptr, name_len, alloc_bytes, &priv_ok);
+                        dw_query_single_private_size(dirfd, name_ptr, name_len, alloc_bytes, &priv_ok, &priv_err);
                     if (!priv_ok) {
+                        if (priv_err == ENOENT) {
+                            /* Entry vanished concurrently after pre-scan FSEvent watermark. */
+                            continue;
+                        }
                         dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
                     }
                 } else {
@@ -2469,6 +2518,9 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
         if (root_open_err == EPERM || root_open_err == EACCES) {
             dw_tree_add_flags(ctx->tree, item->dir_node_id, DW_FLAG_EPERM_SKIPPED);
             dw_atomic_add_u64(&ctx->progress->errors_eperm, 1u);
+        } else if (item->depth > 0u && item->expected_ino == 0u &&
+                   (root_open_err == ENOENT || root_open_err == ENOTDIR || root_open_err == ELOOP)) {
+            /* Work-shed child directory vanished/replaced concurrently after pre-scan watermark. */
         } else {
             dw_atomic_add_u64(&ctx->progress->errors_other, 1u);
         }
@@ -2487,7 +2539,11 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
 
     if (item->depth > 0u || item->expected_ino != 0u) {
         struct stat fst;
-        if (fstat(root_fd, &fst) != 0 || !S_ISDIR(fst.st_mode)) {
+        int fst_rc = -1;
+        do {
+            fst_rc = fstat(root_fd, &fst);
+        } while (fst_rc != 0 && errno == EINTR);
+        if (fst_rc != 0 || !S_ISDIR(fst.st_mode)) {
             dw_atomic_store_u32_rel(&ctx->backend->incomplete_read, 1u);
             if (item->expected_ino != 0u) {
                 dw_atomic_store_u32_rel(&ctx->backend->incremental_invalidated, 1u);
@@ -2645,8 +2701,20 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
             continue;
         }
 
-        int child_fd = openat(parent->dirfd, child_name, child_open_flags);
-        int open_err = (child_fd < 0) ? errno : 0;
+        int child_fd = -1;
+        int open_err = 0;
+        for (;;) {
+            child_fd = openat(parent->dirfd, child_name, child_open_flags);
+            if (child_fd >= 0) {
+                open_err = 0;
+                break;
+            }
+            open_err = errno;
+            if (open_err == EINTR && !dw_wq_is_cancelled(ctx->wq)) {
+                continue;
+            }
+            break;
+        }
 
         /* Release parent FD early once its final child has been opened. */
         if (parent->child_next >= parent->child_end && parent->dirfd >= 0) {
@@ -2699,6 +2767,8 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
                     stack_len--;
                 }
                 break;
+            } else if (open_err == ENOENT || open_err == ENOTDIR || open_err == ELOOP) {
+                /* Child directory vanished or was replaced concurrently after pre-scan watermark. */
             } else {
                 dw_atomic_add_u64(&ctx->progress->errors_other, 1u);
             }

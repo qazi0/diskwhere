@@ -661,6 +661,14 @@ assert summary(t2) == summary(t2_full)
 
 print("macOS FSEvents incremental scan checks OK (26 scenarios verified)")
 PY
+
+    # The injected library cannot be loaded ahead of a sanitizer runtime.
+    if otool -L "${BIN}" | grep -q 'libclang_rt'; then
+        echo "==> 8. macOS fault injection skipped (sanitizer build)"
+    else
+        echo "==> 8. macOS fault injection: interrupted opens, vanished folders, read errors"
+        "${PY}" "$(dirname "$0")/ci_faults.py" "${BIN}"
+    fi
 fi
 
 echo "==> All DiskWhere end-to-end CI checks passed."

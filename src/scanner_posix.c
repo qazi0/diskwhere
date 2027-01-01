@@ -135,7 +135,10 @@ static bool dw_join_child_path(const char *parent_path,
 }
 
 static bool dw_verify_cachedir_tag(int dirfd, const char *name) {
-    int fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = -1;
+    do {
+        fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         return false;
     }
@@ -233,7 +236,11 @@ static int dw_posix_stat_entry(int dirfd, const char *name, DwPosixStatInfo *out
 #ifdef AT_NO_AUTOMOUNT
     flags |= AT_NO_AUTOMOUNT;
 #endif
-    if (statx(dirfd, name, flags, mask, &stx) == 0) {
+    int sx_rc = -1;
+    do {
+        sx_rc = statx(dirfd, name, flags, mask, &stx);
+    } while (sx_rc != 0 && errno == EINTR);
+    if (sx_rc == 0) {
         out->dev_id = (uint64_t)makedev(stx.stx_dev_major, stx.stx_dev_minor);
         out->file_id = (uint64_t)stx.stx_ino;
         out->nlink = (uint64_t)stx.stx_nlink;
@@ -252,7 +259,11 @@ static int dw_posix_stat_entry(int dirfd, const char *name, DwPosixStatInfo *out
 #endif
 
     struct stat st;
-    if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+    int st_rc = -1;
+    do {
+        st_rc = fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW);
+    } while (st_rc != 0 && errno == EINTR);
+    if (st_rc != 0) {
         return -1;
     }
     out->dev_id = (uint64_t)st.st_dev;
@@ -509,7 +520,10 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
         open_flags |= O_NOFOLLOW;
     }
 
-    int dirfd = open(item->path, open_flags);
+    int dirfd = -1;
+    do {
+        dirfd = open(item->path, open_flags);
+    } while (dirfd < 0 && errno == EINTR && !dw_wq_is_cancelled(ctx->wq));
     if (dirfd < 0) {
         int e = errno;
         if (e == EPERM || e == EACCES) {
@@ -550,6 +564,9 @@ DwError dw_scanner_backend_scan_dir(DwScannerWorkerCtx *ctx,
         errno = 0;
         struct dirent *de = readdir(dp);
         if (de == NULL) {
+            if (errno == EINTR) {
+                continue;
+            }
             if (errno != 0) {
                 if (errno == EPERM || errno == EACCES) {
                     parent_extra_flags |= DW_FLAG_EPERM_SKIPPED;
