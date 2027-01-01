@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(diskwhere
-    VERSION 1.1.1
+    VERSION 1.1.2
     DESCRIPTION "Cross-platform pure C17 visual disk analyzer"
     LANGUAGES C
 )
